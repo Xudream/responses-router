@@ -171,4 +171,4 @@ src/responses_router/
 
 ## License
 
-MIT
+Apache-2.0 — see [LICENSE](LICENSE).

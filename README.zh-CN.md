@@ -157,4 +157,4 @@ PYTHONPATH=src python -m unittest discover -s tests -v    # 14 个测试
 
 ## License
 
-MIT
+Apache-2.0 — 见 [LICENSE](LICENSE)。

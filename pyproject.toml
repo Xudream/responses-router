@@ -7,13 +7,13 @@ name = "responses-router"
 version = "0.1.0"
 description = "Local gateway that routes OpenAI Responses / Chat Completions requests to multiple providers by model name (ChatGPT subscription, DeepSeek, any OpenAI-compatible endpoint)."
 readme = "README.md"
-license = { text = "MIT" }
+license = { text = "Apache-2.0" }
 requires-python = ">=3.9"
 authors = [{ name = "Xudream" }]
 keywords = ["openai", "responses-api", "router", "proxy", "codex", "chatgpt", "deepseek", "llm"]
 classifiers = [
   "Programming Language :: Python :: 3",
-  "License :: OSI Approved :: MIT License",
+  "License :: OSI Approved :: Apache Software License",
   "Operating System :: OS Independent",
 ]
 dependencies = ["requests>=2.25"]
