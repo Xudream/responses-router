@@ -1,0 +1,174 @@
+# responses-router
+
+A tiny local gateway that routes **OpenAI Responses API** (and **Chat Completions**) requests to different providers by **model name** — so one `base_url` covers a ChatGPT subscription, DeepSeek, or any OpenAI-compatible endpoint, and clients like Codex can switch models across providers **inside one conversation**.
+
+Single Python file-ish project, one dependency (`requests`), no database, no Docker required. ~200 lines of core logic you can read in one sitting.
+
+## Why
+
+**Codex** (CLI / desktop app) binds every thread to one `model_provider`. If you switch the model in the picker from `deepseek-*` to `gpt-*`, the request still goes to the old provider's endpoint and fails (`The 'deepseek-flash' model is not supported when using Codex with a ChatGPT account`, or an equivalent 400 from DeepSeek).
+
+`responses-router` solves this by making Codex talk to **one** provider (`router`) that dispatches on the model name:
+
+```
+Codex ──► http://127.0.0.1:8799 ──┬─ deepseek-*  ──► https://api.deepseek.com/responses
+                                   ├─ gpt-*, codex-* ──► https://chatgpt.com/backend-api/codex/responses
+                                   └─ anything you configure (OpenAI, Ark, local vLLM, …)
+```
+
+It also works for any other client that speaks the OpenAI Responses or Chat Completions API — point its `base_url` at the router.
+
+## Features
+
+- `POST /v1/responses` — pass-through to the matching upstream
+- `POST /v1/chat/completions` — **bridged** to Responses upstreams (streaming and non-streaming, tools/tool_calls supported)
+- `GET /v1/models` — models declared in your routes
+- `GET /health`
+- Routing by glob patterns on the model name (`deepseek-*`, `gpt-*`, `o[1-9]*`, …)
+- Three auth modes: `passthrough` (forward the client's `Authorization` header), `bearer` (`api_key` / `api_key_env`), `none`
+- Per-route HTTP proxy setting
+- Built-in presets:
+  - `chatgpt` — ChatGPT-subscription quirks handled: forces `store:false`, drops reasoning items that backend did not generate (they cause HTTP 400 when the history came from another provider), forwards `originator` / `session-id` / `thread-id`
+  - `generic` — everything else
+- Streaming SSE relay with chunked transfer
+
+## Install
+
+```bash
+# from source
+git clone https://github.com/Xudream/responses-router.git
+cd responses-router
+pipx install .
+# or: pip install .
+```
+
+Requires Python >= 3.9 and `requests` (installed automatically). On Python < 3.11 add `tomli` (`pip install "responses-router[toml]"`), otherwise the stdlib `tomllib` is used.
+
+## Quick start
+
+```bash
+responses-router init          # writes ~/.config/responses-router/config.toml
+# edit it: set your routes and API keys (env var names, not secrets)
+responses-router serve
+```
+
+Example `~/.config/responses-router/config.toml`:
+
+```toml
+[server]
+host = "127.0.0.1"
+port = 8799
+
+[[routes]]
+name = "deepseek"
+match = ["deepseek-*"]
+url = "https://api.deepseek.com/responses"
+auth = "bearer"
+api_key_env = "DEEPSEEK_API_KEY"
+models = ["deepseek-flash", "deepseek-v4-pro"]
+
+[[routes]]
+name = "chatgpt"
+match = ["gpt-*", "codex-*", "o[1-9]*"]
+url = "https://chatgpt.com/backend-api/codex/responses"
+preset = "chatgpt"
+auth = "passthrough"
+
+# any OpenAI-compatible Responses endpoint
+# [[routes]]
+# name = "openai"
+# match = ["gpt-5*"]
+# url = "https://api.openai.com/v1/responses"
+# auth = "bearer"
+# api_key_env = "OPENAI_API_KEY"
+# proxy = "system"
+```
+
+### Use with Codex
+
+`~/.codex/config.toml`:
+
+```toml
+model = "deepseek-flash"
+model_provider = "router"
+
+[model_providers.router]
+name = "responses-router"
+base_url = "http://127.0.0.1:8799"
+wire_api = "responses"
+supports_websockets = false
+requires_openai_auth = true   # Codex attaches its ChatGPT Authorization + refreshes it
+```
+
+`requires_openai_auth = true` makes Codex send its ChatGPT token on requests (the router forwards it for the `chatgpt` route and ignores it for other routes). Also list models for the picker via `model_catalog_json` pointing at a merged model list, or `model_catalog_url = "http://127.0.0.1:8799/v1/models"` with the `api_key_model_discovery` feature in Codex >= 0.159.
+
+Then in any Codex thread, switching the model between `deepseek-*` and `gpt-*` just works — no provider change needed.
+
+### Use with the OpenAI Python SDK
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8799/v1", api_key="unused")
+
+# Responses API
+r = client.responses.create(model="deepseek-flash", input="hello")
+# Chat Completions (bridged)
+r = client.chat.completions.create(model="gpt-6.1-sol", messages=[{"role": "user", "content": "hello"}])
+```
+
+(For the ChatGPT subscription route, the client must supply a ChatGPT `Authorization` header — e.g. Codex does this with `requires_openai_auth`; or the router falls back to `~/.codex/auth.json` tokens.)
+
+## Config reference
+
+### `[server]`
+| key | default | meaning |
+|---|---|---|
+| `host` | `127.0.0.1` | bind address (keep loopback unless you add your own auth) |
+| `port` | `8799` | listen port |
+| `codex_home` | `$CODEX_HOME` or `~/.codex` | where to read `auth.json` fallback tokens |
+| `log_level` | `info` | `debug`/`info`/`warning` |
+
+### `[[routes]]`
+| key | meaning |
+|---|---|
+| `name` | route name for logs |
+| `match` | list of glob patterns matched against the model name (case-insensitive, first matching route wins) |
+| `url` | full upstream URL (the router does not append paths; give the exact `/responses` endpoint) |
+| `preset` | `generic` (default) or `chatgpt` (store=false + reasoning cleanup + header forwarding) |
+| `auth` | `passthrough` (forward client `Authorization`, for `chatgpt` preset falls back to `~/.codex/auth.json`), `bearer` (use `api_key` / `api_key_env`), `none` |
+| `api_key_env` | env var name holding the key (recommended over `api_key`) |
+| `api_key` | literal key (avoid committing config with this) |
+| `proxy` | `"system"`/`"env"` to use env proxy, a URL like `http://127.0.0.1:7890`, or omit for direct |
+| `models` | model ids returned by `/v1/models` (optional, for UIs) |
+| `headers` | extra static headers sent upstream (optional table) |
+
+## Notes & pitfalls
+
+- **ChatGPT backend is not officially documented.** The router targets the same endpoint Codex uses (`https://chatgpt.com/backend-api/codex/responses`) and works with a ChatGPT subscription login. Endpoints and validation rules may change with OpenAI releases; follow Codex updates.
+- **Foreign reasoning items** — when a thread's history was produced by another provider (DeepSeek etc.) and you continue it on ChatGPT, the backend returns `Invalid 'input[N].content': array too long... max length 0` or `invalid_encrypted_content`. The `chatgpt` preset drops such reasoning items automatically (keeps only items with empty `content` and long `encrypted_content`).
+- **`store: false` is required** by the ChatGPT Codex backend; `input` must be a list of items.
+- Requests are forwarded verbatim for generic routes; only `chatgpt` routes get the transformations above.
+- The router is a local single-user tool: it has no authentication. Keep it bound to `127.0.0.1`.
+
+## Development
+
+```bash
+PYTHONPATH=src python -m unittest discover -s tests -v    # 14 tests, stdlib unittest
+# or: pytest
+```
+
+Layout:
+
+```
+src/responses_router/
+  config.py      TOML config loading & validation
+  transforms.py  route matching, auth headers, chatgpt preset
+  translate.py   chat.completions <-> Responses translation & SSE translator
+  server.py      ThreadingHTTPServer handler
+  cli.py         `responses-router serve|init`
+```
+
+## License
+
+MIT

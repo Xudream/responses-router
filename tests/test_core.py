@@ -1,0 +1,237 @@
+"""Unit + end-to-end tests for responses-router (run with `python -m unittest` or pytest)."""
+import json
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import requests
+
+from responses_router.config import Config, Route, parse_config
+from responses_router.server import make_server
+from responses_router.transforms import match_route, prepare_request
+from responses_router.translate import (ChatStreamTranslator, chat_to_responses,
+                                        iter_sse, responses_to_chat)
+
+
+class TestRouting(unittest.TestCase):
+    def setUp(self):
+        self.cfg = parse_config({
+            "routes": [
+                {"name": "deepseek", "match": ["deepseek-*"], "url": "http://x/ds"},
+                {"name": "chatgpt", "match": ["gpt-*", "codex-*", "o[1-9]*"], "url": "http://x/cg",
+                 "preset": "chatgpt"},
+            ]
+        })
+
+    def test_match_first_wins(self):
+        self.assertEqual(match_route(self.cfg.routes, "deepseek-flash").name, "deepseek")
+        self.assertEqual(match_route(self.cfg.routes, "gpt-6.1-sol").name, "chatgpt")
+        self.assertEqual(match_route(self.cfg.routes, "codex-auto-review").name, "chatgpt")
+        self.assertEqual(match_route(self.cfg.routes, "o3-mini").name, "chatgpt")
+        self.assertIsNone(match_route(self.cfg.routes, "glm-5.3"))
+
+    def test_bad_config_raises(self):
+        from responses_router.config import ConfigError
+        with self.assertRaises(ConfigError):
+            parse_config({"routes": [{"name": "x", "url": "http://x"}]})
+
+
+class TestTransforms(unittest.TestCase):
+    def setUp(self):
+        self.cfg = Config(codex_home="/nonexistent")
+        self.cg = Route(name="chatgpt", match=["gpt-*"], url="http://x", preset="chatgpt")
+
+    def test_chatgpt_preset_sets_store_false_and_drops_foreign_reasoning(self):
+        payload = {
+            "model": "gpt-6.1-sol",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                {"type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "thinking..."}],
+                 "encrypted_content": "e124efe0-82ce-49cc-bbf7-ee17b2fdaef3-0"},
+                {"type": "reasoning", "summary": [], "content": [],
+                 "encrypted_content": "A" * 400},
+            ],
+        }
+        _body, headers, _px = prepare_request(self.cg, payload, {"authorization": "Bearer x"}, self.cfg)
+        self.assertFalse(payload["store"])
+        types = [i.get("type") for i in payload["input"]]
+        self.assertEqual(types, ["message", "reasoning"])
+        self.assertGreaterEqual(len(payload["input"][1]["encrypted_content"]), 100)
+        self.assertEqual(headers["originator"], "codex_cli_rs")
+
+    def test_chatgpt_auth_passthrough_and_account_header(self):
+        payload = {"model": "gpt-6.1-sol", "input": []}
+        headers_in = {"authorization": "Bearer incoming-token", "chatgpt-account-id": "acct-1",
+                      "originator": "codex_exec"}
+        _b, headers, _px = prepare_request(self.cg, payload, headers_in, self.cfg)
+        self.assertEqual(headers["Authorization"], "Bearer incoming-token")
+        self.assertEqual(headers["chatgpt-account-id"], "acct-1")
+        self.assertEqual(headers["originator"], "codex_exec")
+
+    def test_missing_chatgpt_auth_raises(self):
+        with self.assertRaises(ValueError):
+            prepare_request(self.cg, {"model": "gpt-6.1-sol", "input": []}, {}, self.cfg)
+
+    def test_bearer_auth_from_env(self):
+        import os
+        os.environ["RR_TEST_KEY"] = "sk-test"
+        route = Route(name="ds", match=["deepseek-*"], url="http://x", auth="bearer", api_key_env="RR_TEST_KEY")
+        _b, headers, _px = prepare_request(route, {"model": "deepseek-flash", "input": []}, {}, self.cfg)
+        self.assertEqual(headers["Authorization"], "Bearer sk-test")
+
+
+class TestTranslate(unittest.TestCase):
+    def test_chat_to_responses(self):
+        body = {
+            "model": "mock-1",
+            "messages": [
+                {"role": "system", "content": "be nice"},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "get", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "result"},
+            ],
+            "tools": [{"type": "function", "function": {"name": "get", "parameters": {"type": "object"}}}],
+            "max_tokens": 50,
+            "stream": True,
+        }
+        out = chat_to_responses(body)
+        self.assertEqual(out["instructions"], "be nice")
+        self.assertEqual(out["max_output_tokens"], 50)
+        self.assertTrue(out["stream"])
+        kinds = [i.get("type") for i in out["input"]]
+        self.assertEqual(kinds, ["message", "function_call", "function_call_output"])
+        self.assertEqual(out["tools"][0]["name"], "get")
+
+    def test_responses_to_chat(self):
+        resp = {
+            "id": "resp_1", "created_at": 1, "status": "completed", "model": "mock-1",
+            "output": [{"type": "message", "role": "assistant",
+                        "content": [{"type": "output_text", "text": "hello"}]}],
+            "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
+        }
+        chat = responses_to_chat(resp, "mock-1")
+        self.assertEqual(chat["choices"][0]["message"]["content"], "hello")
+        self.assertEqual(chat["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(chat["usage"]["total_tokens"], 5)
+
+    def test_stream_translator(self):
+        tr = ChatStreamTranslator("mock-1")
+        self.assertIn("role", tr.start())
+        p1 = tr.process("response.output_text.delta", json.dumps({"type": "response.output_text.delta", "delta": "hel"}))
+        p2 = tr.process("response.output_text.delta", json.dumps({"type": "response.output_text.delta", "delta": "lo"}))
+        p3 = tr.process("response.completed", json.dumps({
+            "type": "response.completed",
+            "response": {"usage": {"input_tokens": 1, "output_tokens": 2, "total_tokens": 3}}}))
+        self.assertTrue(any("hel" in x for x in p1))
+        self.assertTrue(any("lo" in x for x in p2))
+        self.assertEqual(len(p3), 2)
+        self.assertIn("data: [DONE]", p3[1])
+        self.assertIn('"finish_reason": "stop"', p3[0])
+
+
+class _FakeUpstream(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    received = []
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(n) or b"{}")
+        _FakeUpstream.received.append({"path": self.path, "body": body, "headers": dict(self.headers)})
+        model = body.get("model")
+        completed = {
+            "id": "resp_1", "object": "response", "created_at": 1, "model": model,
+            "status": "completed",
+            "output": [{"type": "message", "role": "assistant",
+                        "content": [{"type": "output_text", "text": "hello"}]}],
+            "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
+        }
+        if not body.get("stream"):
+            data = json.dumps(completed).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        events = [
+            ("response.created", {"type": "response.created", "response": {"id": "resp_1"}}),
+            ("response.output_text.delta", {"type": "response.output_text.delta", "delta": "hel"}),
+            ("response.output_text.delta", {"type": "response.output_text.delta", "delta": "lo"}),
+            ("response.completed", {"type": "response.completed", "response": completed}),
+        ]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        for name, obj in events:
+            chunk = ("event: %s\ndata: %s\n\n" % (name, json.dumps(obj))).encode()
+            self.wfile.write(("%x\r\n" % len(chunk)).encode() + chunk + b"\r\n")
+            self.wfile.flush()
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
+
+
+class TestEndToEnd(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.up = ThreadingHTTPServer(("127.0.0.1", 0), _FakeUpstream)
+        cls.up_port = cls.up.server_address[1]
+        threading.Thread(target=cls.up.serve_forever, daemon=True).start()
+        cfg = Config(routes=[
+            Route(name="mock", match=["mock-*"], url="http://127.0.0.1:%d/responses" % cls.up_port,
+                  auth="none", models=["mock-1"]),
+        ])
+        cls.router = make_server(cfg, host="127.0.0.1", port=0)
+        cls.base = "http://127.0.0.1:%d" % cls.router.server_address[1]
+        threading.Thread(target=cls.router.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.router.shutdown()
+        cls.up.shutdown()
+
+    def setUp(self):
+        _FakeUpstream.received.clear()
+
+    def test_health_and_models(self):
+        self.assertEqual(requests.get(self.base + "/health").json()["ok"], True)
+        data = requests.get(self.base + "/v1/models").json()
+        self.assertEqual([m["id"] for m in data["data"]], ["mock-1"])
+
+    def test_responses_stream_bridge_to_chat(self):
+        body = {"model": "mock-1", "messages": [{"role": "user", "content": "hi"}], "stream": True}
+        r = requests.post(self.base + "/v1/chat/completions", json=body, stream=True)
+        self.assertEqual(r.status_code, 200)
+        text = "".join(chunk.decode() for chunk in r.iter_content(chunk_size=None))
+        self.assertIn('"content": "hel"', text)
+        self.assertIn('"content": "lo"', text)
+        self.assertIn("data: [DONE]", text)
+        sent = _FakeUpstream.received[0]
+        self.assertTrue(sent["body"]["stream"])
+        self.assertEqual(sent["body"]["input"][0]["role"], "user")
+
+    def test_chat_non_stream(self):
+        body = {"model": "mock-1", "messages": [{"role": "user", "content": "hi"}]}
+        r = requests.post(self.base + "/v1/chat/completions", json=body)
+        self.assertEqual(r.status_code, 200)
+        j = r.json()
+        self.assertEqual(j["choices"][0]["message"]["content"], "hello")
+        self.assertEqual(j["object"], "chat.completion")
+
+    def test_responses_non_stream_aggregated(self):
+        body = {"model": "mock-1", "input": [{"role": "user", "content": "hi"}]}
+        r = requests.post(self.base + "/v1/responses", json=body)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["output"][0]["content"][0]["text"], "hello")
+
+    def test_unknown_model_400(self):
+        r = requests.post(self.base + "/v1/responses", json={"model": "nope", "input": []})
+        self.assertEqual(r.status_code, 400)
+
+
+if __name__ == "__main__":
+    unittest.main()

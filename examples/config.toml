@@ -1,0 +1,45 @@
+# responses-router — example config
+# Copy to ~/.config/responses-router/config.toml and edit, or run `responses-router init`.
+
+[server]
+host = "127.0.0.1"
+port = 8799
+log_level = "info"
+
+# DeepSeek (native Responses API)
+[[routes]]
+name = "deepseek"
+match = ["deepseek-*"]
+url = "https://api.deepseek.com/responses"
+auth = "bearer"
+api_key_env = "DEEPSEEK_API_KEY"
+models = ["deepseek-flash", "deepseek-v4-pro"]
+
+# OpenAI ChatGPT subscription backend (your Codex login)
+# auth = "passthrough" forwards the client's ChatGPT Authorization header;
+# if it is absent (e.g. a plain HTTP client) the router falls back to
+# ~/.codex/auth.json tokens.
+[[routes]]
+name = "chatgpt"
+match = ["gpt-*", "codex-*", "o[1-9]*"]
+url = "https://chatgpt.com/backend-api/codex/responses"
+preset = "chatgpt"
+auth = "passthrough"
+# proxy = "system"      # uncomment if chatgpt.com needs a proxy on your network
+
+# Any OpenAI-compatible /v1/responses endpoint
+# [[routes]]
+# name = "openai"
+# match = ["gpt-5*"]
+# url = "https://api.openai.com/v1/responses"
+# auth = "bearer"
+# api_key_env = "OPENAI_API_KEY"
+# proxy = "system"
+
+# Another provider with its own key
+# [[routes]]
+# name = "ark"
+# match = ["glm-*"]
+# url = "https://ark.cn-beijing.volces.com/api/coding/v3/responses"
+# auth = "bearer"
+# api_key_env = "ARK_API_KEY"

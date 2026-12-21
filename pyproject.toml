@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "responses-router"
+version = "0.1.0"
+description = "Local gateway that routes OpenAI Responses / Chat Completions requests to multiple providers by model name (ChatGPT subscription, DeepSeek, any OpenAI-compatible endpoint)."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [{ name = "Xudream" }]
+keywords = ["openai", "responses-api", "router", "proxy", "codex", "chatgpt", "deepseek", "llm"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+]
+dependencies = ["requests>=2.25"]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+# Python < 3.11 needs a TOML parser for config files
+toml = ["tomli>=2.0; python_version < '3.11'"]
+
+[project.scripts]
+responses-router = "responses_router.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/responses_router"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
