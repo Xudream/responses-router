@@ -73,6 +73,13 @@ class Gateway(unittest.TestCase):
                         url=url + "/responses",
                         auth="passthrough",
                     ),
+                    dict(
+                        name="cmap",
+                        match=["cmap-*"],
+                        url=url + "/chat/completions",
+                        protocol="chat_completions",
+                        reasoning_map={"xhigh": "high"},
+                    ),
                 ]
             }
         )
@@ -451,6 +458,85 @@ class Gateway(unittest.TestCase):
             self.assertEqual(r.status_code, 200)
             self.assertTrue(any(expected in line for line in cm.output), cm.output)
 
+    def test_dual_router_key_headers_not_forwarded(self):
+        self.up.reply = (200, {"ok": True})
+        with (
+            patch.dict(os.environ, TEST_ROUTER_TOKEN="mock4"),
+            patch.object(self.cfg, "token_env", "TEST_ROUTER_TOKEN"),
+        ):
+            r = self.client.post(
+                self.base + "/responses",
+                json=dict(model="pass-x", input="hi"),
+                headers={
+                    "X-Router-Key": "mock4",
+                    "Authorization": "Bearer mock4",
+                },
+                timeout=3,
+            )
+            self.assertEqual(r.status_code, 200)
+            self.assertNotIn("Authorization", self.up.received[-1][2])
+
+    def test_reasoning_map_chat_upstream_end_to_end(self):
+        self.up.reply = (
+            200,
+            [dict(choices=[dict(delta=dict(content="ok"), finish_reason="stop")]), "[DONE]"],
+        )
+        r = self.post(
+            "responses", "cmap-1", stream=True, input="hi",
+            reasoning=dict(effort="xhigh"),
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.up.received[-1][1]["reasoning_effort"], "high")
+
+    def test_sse_terminal_incomplete_and_filtered(self):
+        cases = [
+            (
+                [{"type": "response.incomplete", "response": {
+                    "output": [], "incomplete_details": {"reason": "max_output_tokens"}}}],
+                "outcome=incomplete",
+                "terminal=incomplete",
+            ),
+            (
+                [{"type": "response.incomplete", "response": {
+                    "output": [], "incomplete_details": {"reason": "content_filter"}}}],
+                "outcome=filtered",
+                "terminal=filtered",
+            ),
+            (
+                [{"type": "response.output_text.delta", "delta": "hi"}, "[DONE]"],
+                "outcome=truncated",
+                "terminal=truncated",
+            ),
+        ]
+        for events, expected_outcome, expected_terminal in cases:
+            self.up.reply = (200, events)
+            with self.assertLogs("responses_router", level="INFO") as cm:
+                r = self.post("responses", input="hi", stream=True)
+            self.assertEqual(r.status_code, 200)
+            joined = "\n".join(cm.output)
+            self.assertIn(expected_outcome, joined)
+            self.assertIn(expected_terminal, joined)
+
+    def test_chat_finish_reason_maps_to_terminal_state(self):
+        cases = [("length", "outcome=incomplete", "terminal=incomplete"),
+                 ("content_filter", "outcome=filtered", "terminal=filtered"),
+                 ("stop", "outcome=ok", "terminal=completed")]
+        for reason, expected_outcome, expected_terminal in cases:
+            self.up.reply = (
+                200,
+                [
+                    dict(choices=[dict(delta=dict(content="x"), finish_reason=None)]),
+                    dict(choices=[dict(delta={}, finish_reason=reason)]),
+                    "[DONE]",
+                ],
+            )
+            with self.assertLogs("responses_router", level="INFO") as cm:
+                r = self.post(model="fast", messages=[], stream=True)
+            self.assertEqual(r.status_code, 200)
+            joined = "\n".join(cm.output)
+            self.assertIn(expected_outcome, joined)
+            self.assertIn(expected_terminal, joined)
+
     def test_router_key_bearer(self):
         with (
             patch.dict(os.environ, TEST_ROUTER_TOKEN="mock2"),
@@ -555,3 +641,132 @@ class SlowStreamTests(unittest.TestCase):
         self.assertLess(elapsed, 1.0)
         self.assertFalse(up.prefetched)
         self.assertIn(b"response.completed", rest)
+
+
+class AbruptUpstream(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        e1 = b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hi"}\n\n'
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(e1) + 1000))
+        self.end_headers()
+        self.wfile.write(e1)
+        self.wfile.flush()
+        time.sleep(0.05)
+        self.connection.shutdown(2)
+        self.connection.close()
+
+
+class CancelUpstream(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        try:
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            e1 = b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hi"}\n\n'
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(e1) + 200))
+            self.end_headers()
+            self.wfile.write(e1)
+            self.wfile.flush()
+            try:
+                self.connection.settimeout(0.2)
+                # block waiting for upstream to be closed by the router watcher
+                deadline = time.time() + 2.5
+                while time.time() < deadline:
+                    try:
+                        data = self.connection.recv(1)
+                        if data == b"":
+                            break
+                    except OSError:
+                        break
+                else:
+                    self.wfile.write(b"data: {}\n\n")
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                self.server.closed_at = time.time()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+class RobustnessTests(unittest.TestCase):
+    def _run(self, handler, model, timeout=10):
+        up = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+        self.addCleanup(up.server_close)
+        self.addCleanup(up.shutdown)
+        cfg = parse_config({"routes": [{"name": "m", "match": [model.split("-")[0] + "-*"],
+                                        "url": "http://127.0.0.1:%d/x" % up.server_port}]})
+        router = make_server(cfg, port=0)
+        threading.Thread(target=router.serve_forever, daemon=True).start()
+        self.addCleanup(router.server_close)
+        self.addCleanup(router.shutdown)
+        session = requests.Session()
+        session.trust_env = False
+        self.addCleanup(session.close)
+        return up, session, "http://127.0.0.1:%d" % router.server_port
+
+    def test_abrupt_upstream_recorded_as_error(self):
+        up, session, base = self._run(AbruptUpstream, "abrupt-1")
+        with self.assertLogs("responses_router", level="INFO") as cm:
+            with session.post(
+                base + "/v1/responses",
+                json={"model": "abrupt-1", "input": "hi", "stream": True},
+                stream=True,
+                timeout=5,
+            ) as r:
+                data = b"".join(r.iter_content(chunk_size=None))
+        self.assertEqual(r.status_code, 200)
+        self.assertIn(b"event: error", data)
+        joined = "\n".join(cm.output)
+        self.assertIn("outcome=error", joined)
+        self.assertNotIn("outcome=ok", joined)
+
+    def test_client_cancel_releases_upstream_promptly(self):
+        up, session, base = self._run(CancelUpstream, "cancel-1")
+        logs = []
+
+        class Collect(__import__("logging").Handler):
+            def emit(self, record):
+                logs.append(record.getMessage())
+
+        handler = Collect()
+        logging = __import__("logging")
+        logger = logging.getLogger("responses_router")
+        logger.addHandler(handler)
+        self.addCleanup(logger.removeHandler, handler)
+        old_level = logger.level
+        logger.setLevel(logging.INFO)
+        self.addCleanup(logger.setLevel, old_level)
+        r = session.post(
+            base + "/v1/responses",
+            json={"model": "cancel-1", "input": "hi", "stream": True},
+            stream=True,
+            timeout=10,
+        )
+        it = r.iter_content(chunk_size=1)
+        first = next(it)
+        t0 = time.time()
+        r.close()
+        deadline = t0 + 1.5
+        while time.time() < deadline and not any(
+            "outcome=disconnected" in line for line in logs
+        ):
+            time.sleep(0.05)
+        self.assertTrue(first)
+        self.assertTrue(
+            any("outcome=disconnected" in line for line in logs),
+            f"disconnect not logged within 1.5s: {logs}",
+        )

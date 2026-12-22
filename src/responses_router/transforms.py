@@ -85,10 +85,18 @@ def prepare_request(
 
     if "model" in payload:
         payload["model"] = route.target(payload["model"])
-    if route.reasoning_map and isinstance(payload.get("reasoning"), dict):
-        effort = payload["reasoning"].get("effort")
+    for key in route.params_drop:
+        payload.pop(key, None)
+    if route.params_override:
+        payload.update(route.params_override)
+    if route.reasoning_map:
+        if isinstance(payload.get("reasoning"), dict):
+            effort = payload["reasoning"].get("effort")
+            if effort in route.reasoning_map:
+                payload["reasoning"]["effort"] = route.reasoning_map[effort]
+        effort = payload.get("reasoning_effort")
         if effort in route.reasoning_map:
-            payload["reasoning"]["effort"] = route.reasoning_map[effort]
+            payload["reasoning_effort"] = route.reasoning_map[effort]
     if route.reasoning == "drop" and isinstance(payload.get("input"), list):
         payload["input"] = [
             x
@@ -144,11 +152,6 @@ def prepare_request(
             )
         if route.preset == "chatgpt" and acct:
             headers["chatgpt-account-id"] = acct
-
-    for key in route.params_drop:
-        payload.pop(key, None)
-    if route.params_override:
-        payload.update(route.params_override)
 
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
         "utf-8"

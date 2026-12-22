@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
 
-from responses_router.config import Config, Route, parse_config
+from responses_router.config import Config, ConfigError, Route, parse_config
 from responses_router.server import make_server
 from responses_router.transforms import match_route, prepare_request
 from responses_router.translate import (ChatStreamTranslator, chat_to_responses,
@@ -406,3 +406,71 @@ class TestReviewFixes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestFinalFixes(unittest.TestCase):
+    def _cfg(self, **extra):
+        return parse_config(
+            {"routes": [dict(name="c", match=["c-*"], url="https://example.test/x", **extra)]}
+        )
+
+    def test_reasoning_map_chat_upstream(self):
+        from responses_router.bridge import to_chat
+
+        cfg = self._cfg(protocol="chat_completions", reasoning_map={"xhigh": "high"})
+        payload = to_chat(
+            {"model": "c-1", "input": "hi", "reasoning": {"effort": "xhigh"}}, {}
+        )
+        out, _, _ = prepare_request(cfg.routes[0], payload, {}, cfg)
+        self.assertEqual(json.loads(out)["reasoning_effort"], "high")
+
+    def test_reasoning_map_responses_upstream(self):
+        cfg = self._cfg(reasoning_map={"xhigh": "high"})
+        out, _, _ = prepare_request(
+            cfg.routes[0],
+            {"model": "c-1", "input": "hi", "reasoning": {"effort": "xhigh"}},
+            {},
+            cfg,
+        )
+        self.assertEqual(json.loads(out)["reasoning"]["effort"], "high")
+
+    def test_params_override_protected_rejected(self):
+        for key, val in (
+            ("model", "x"),
+            ("stream", True),
+            ("input", "x"),
+            ("messages", []),
+        ):
+            with self.assertRaises(ConfigError):
+                self._cfg(params={"override": {key: val}})
+
+    def test_chatgpt_preset_wins_over_override(self):
+        cfg = parse_config(
+            {
+                "routes": [
+                    dict(
+                        name="g",
+                        match=["gpt-*"],
+                        url="https://example.test/responses",
+                        preset="chatgpt",
+                        auth="passthrough",
+                        params={"override": {"store": True}},
+                    )
+                ]
+            }
+        )
+        out, _, _ = prepare_request(
+            cfg.routes[0],
+            {"model": "gpt-x", "input": "hi", "stream": True},
+            {"Authorization": "Bearer client-token"},
+            cfg,
+        )
+        self.assertFalse(json.loads(out)["store"])
+
+    def test_total_timeout_validated(self):
+        self.assertEqual(self._cfg(total_timeout=30).routes[0].total_timeout, 30)
+        self.assertEqual(self._cfg().routes[0].total_timeout, 0)
+        with self.assertRaises(ConfigError):
+            self._cfg(total_timeout=-1)
+        with self.assertRaises(ConfigError):
+            self._cfg(total_timeout=True)

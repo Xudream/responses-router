@@ -143,7 +143,8 @@ Matching protocols pass through. The bridge supports text, image URLs, parallel 
 - Generic routes default to `auth = "none"`. Set `passthrough` explicitly to forward credentials. The ChatGPT preset still defaults to passthrough. Omitting `proxy` selects a direct connection.
 - First match wins, including aliases. Aliases appear in the model list. Place specific patterns first. Validation warns about common shadowing cases but cannot detect every glob overlap.
 - Prefer loopback. Other binds require `[server]` option `token_env` naming an environment variable. When configured, every endpoint requires the router key in the `X-Router-Key` header or `Authorization: Bearer <key>`. Use TLS for external access. When the router key arrives as `Authorization: Bearer`, that header is stripped before routing (never forwarded upstream). Defaults are `max_body_bytes = 33554432` and `max_connections = 64`.
-- Per route, `read_timeout` is the upstream idle timeout in seconds. Set `attempts` to 1–3. Only HTTP 429 and 503 are retried before output. A Retry-After date or delay over 10 seconds is relayed immediately. No automatic provider switching.
+- Per route, `read_timeout` is the upstream idle timeout in seconds; `total_timeout` (0 = disabled) caps the whole request. Set `attempts` to 1–3. Only HTTP 429 and 503 are retried before output. A Retry-After date or delay over 10 seconds is relayed immediately. No automatic provider switching. If the client disconnects while streaming, the upstream request is aborted promptly (outcome `disconnected`).
+- Each request logs `outcome` and `terminal`: `ok`/`completed`, `incomplete` (`response.incomplete` or chat `finish_reason=length`), `filtered` (`content_filter`), `error` (`failed`/`cancelled`/HTTP error), `truncated` (stream ended without a terminal event, including a Responses stream that only sent `[DONE]`), `timeout`, or `disconnected`.
 - Responses routes support `reasoning` policies `auto` (default ChatGPT heuristic), `drop` (remove all historical reasoning items), and `keep`.
 - Reload routes with `kill -HUP <PID>` on Unix. Invalid config leaves active routes unchanged. Restart to change host, port, connection limit or token variable name. These commands only inspect local configuration.
 
@@ -179,7 +180,8 @@ responses-router explain fast
 | `headers` | extra static headers sent upstream (optional table) |
 | `params.drop` | top-level request fields removed before sending upstream (list of strings) |
 | `params.override` | table of fields forcibly set on the upstream request body, e.g. `store = false` |
-| `reasoning_map` | map effort names for this upstream, e.g. `minimal = "low"` |
+| `reasoning_map` | map effort names for this upstream (Responses `reasoning.effort` and Chat `reasoning_effort`), e.g. `minimal = "low"` |
+| `total_timeout` | total request deadline in seconds, `0` disables (default `0`) |
 
 ## Notes & pitfalls
 

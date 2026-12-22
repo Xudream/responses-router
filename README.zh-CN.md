@@ -142,7 +142,8 @@ attempts = 1
 - 普通路由默认 `auth = "none"`。如需转发客户端令牌，显式选择 `passthrough`。ChatGPT 预设仍默认透传。未设置 `proxy` 时直连。
 - 首个匹配的路由生效。别名也参与匹配并显示在模型列表中。将具体规则放在宽泛规则前。配置检查会提示常见遮挡，不能穷举所有 glob 交集。
 - 默认使用回环地址。非回环监听必须配置 `[server]` 的 `token_env`，值为保存密钥的环境变量名。启用后所有端点都要求路由密钥：`X-Router-Key` 请求头或 `Authorization: Bearer <key>`。外部网络请另外配置 TLS。用 `Authorization: Bearer` 提供路由密钥时，该请求头会在路由前被剥离（不会转发给上游）。默认 `max_body_bytes = 33554432`，`max_connections = 64`。
-- 路由的 `read_timeout` 是上游读取空闲秒数。`attempts` 可设为 1 到 3，仅重试尚未向客户端输出的 HTTP 429 和 503。若上游指定超过 10 秒或日期形式的 Retry-After，直接返回给客户端。不会自动切换厂商。
+- 路由的 `read_timeout` 是上游读取空闲秒数；`total_timeout`（0 表示关闭）限制整个请求的总时长。`attempts` 可设为 1 到 3，仅重试尚未向客户端输出的 HTTP 429 和 503。若上游指定超过 10 秒或日期形式的 Retry-After，直接返回给客户端。不会自动切换厂商。流式输出期间客户端断开连接时，上游请求会尽快中止（日志 outcome 记为 `disconnected`）。
+- 每次请求的日志包含 `outcome` 与 `terminal`：`ok`/`completed`、`incomplete`（`response.incomplete` 或 chat `finish_reason=length`）、`filtered`（`content_filter`）、`error`（`failed`/`cancelled`/HTTP 错误）、`truncated`（流结束时缺少终止事件，包括 Responses 流只发送了 `[DONE]`）、`timeout`、`disconnected`。
 - Responses 路由的 `reasoning` 可选 `auto`（默认，ChatGPT 使用启发式过滤）、`drop`（移除所有历史推理项）或 `keep`（保留）。
 - Unix 下使用 `kill -HUP <PID>` 重新加载路由。配置无效时继续使用原配置。监听地址、端口、连接上限和鉴权环境变量名变动需重启。以下诊断命令只检查本地配置，不调用厂商。
 
@@ -177,8 +178,9 @@ responses-router explain fast
 | `models` | `/v1/models` 返回的模型 id（可选） |
 | `headers` | 追加给上游的静态请求头（可选表） |
 | `params.drop` | 发给上游前要删除的顶层请求字段（字符串列表） |
-| `params.override` | 强制写入上游请求体的字段表，如 `store = false` |
-| `reasoning_map` | 推理等级映射，如 `minimal = "low"` |
+| `params.override` | 强制写入上游请求体的字段表，如 `store = false`（`model`、`stream`、`input`、`messages` 为受保护字段会被拒绝；ChatGPT 预设的 `store=false` 仍会生效） |
+| `reasoning_map` | 推理等级映射（同时作用于 Responses `reasoning.effort` 与 Chat `reasoning_effort`），如 `minimal = "low"` |
+| `total_timeout` | 整个请求的总时限秒数，`0` 表示关闭（默认 `0`） |
 
 ## 注意 / 踩坑
 

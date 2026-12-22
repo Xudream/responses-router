@@ -5,6 +5,7 @@ from contextlib import contextmanager
 
 import requests
 from requests.adapters import HTTPAdapter
+from requests.exceptions import ChunkedEncodingError, RequestException
 
 
 @contextmanager
@@ -14,6 +15,9 @@ def upstream(handler, route, prepared):
     session.trust_env = False
     if (route.proxy or "").strip().lower() in ("env", "system", "default"):
         proxies = requests.utils.get_environ_proxies(route.url)
+    read_timeout = route.read_timeout
+    if getattr(route, "total_timeout", 0):
+        read_timeout = min(read_timeout, max(1, route.total_timeout))
     for attempt in range(route.attempts):
         session.cookies.clear()
         with session.post(
@@ -23,7 +27,7 @@ def upstream(handler, route, prepared):
             proxies=proxies,
             stream=True,
             allow_redirects=False,
-            timeout=(20, route.read_timeout),
+            timeout=(20, read_timeout),
         ) as response:
             delay = response.headers.get("Retry-After", str(2**attempt))
             if (
@@ -38,6 +42,13 @@ def upstream(handler, route, prepared):
         time.sleep(int(delay))
 
 
+def _translate_stream_error(exc):
+    """read1() bypasses requests' exception translation; normalize to requests types."""
+    if isinstance(exc, RequestException):
+        return exc
+    return ChunkedEncodingError(str(exc) or type(exc).__name__)
+
+
 def iter_chunks(response, size=65536):
     """Yield response bytes as they arrive.
 
@@ -50,14 +61,20 @@ def iter_chunks(response, size=65536):
     read1 = getattr(raw, "read1", None)
     if read1 is not None:
         while True:
-            chunk = read1(size, decode_content=True)
+            try:
+                chunk = read1(size, decode_content=True)
+            except Exception as exc:  # urllib3 ProtocolError/ReadTimeoutError/...
+                raise _translate_stream_error(exc) from exc
             if not chunk:
                 break
             yield chunk
     else:  # pragma: no cover - urllib3 < 2 fallback
-        for chunk in response.iter_content(chunk_size=1):
-            if chunk:
-                yield chunk
+        try:
+            for chunk in response.iter_content(chunk_size=1):
+                if chunk:
+                    yield chunk
+        except Exception as exc:
+            raise _translate_stream_error(exc) from exc
 
 
 def iter_lines(response):

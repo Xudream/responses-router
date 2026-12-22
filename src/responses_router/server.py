@@ -6,6 +6,8 @@ import hmac
 import json
 import logging
 import os
+import select
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +26,14 @@ from .translate import (
 from .transport import iter_chunks, iter_lines, new_session, upstream
 
 log = logging.getLogger("responses_router")
+
+
+class ClientGone(Exception):
+    """The downstream client closed the connection while we were streaming."""
+
+
+class StreamTimeout(Exception):
+    """The request exceeded the route's total_timeout budget."""
 
 
 class UpstreamError(Exception):
@@ -125,20 +135,22 @@ class Handler(BaseHTTPRequestHandler):
         if self.cfg.token_env:
             token = os.getenv(self.cfg.token_env) or ""
             supplied = self.headers.get("X-Router-Key") or ""
-            via_bearer = False
+            auth = self.headers.get("Authorization") or ""
+            bearer = ""
+            if auth.lower().startswith("bearer "):
+                bearer = auth[7:].strip()
             if not supplied:
-                auth = self.headers.get("Authorization") or ""
-                if auth.lower().startswith("bearer "):
-                    supplied = auth[7:].strip()
-                    via_bearer = True
+                supplied = bearer
             if not token or not hmac.compare_digest(
                 token.encode(), supplied.encode()
             ):
                 self.close_connection = True
                 self._error(401, "invalid router key")
                 return False
-            # 路由器密钥只用于网关鉴权，不能当上游凭据转发
-            self._strip_auth = via_bearer
+            # 路由器密钥只用于网关鉴权：只要 Authorization 里就是路由密钥，就一律剥离
+            # （即使本次是通过 X-Router-Key 头通过的鉴权）
+            if bearer and hmac.compare_digest(token.encode(), bearer.encode()):
+                self._strip_auth = True
         return True
 
     def do_GET(self):
@@ -193,23 +205,41 @@ class Handler(BaseHTTPRequestHandler):
         self.route_name = "-"
         self.up_stream = False
         self.sse_terminal = None
+        self.deadline = None
+        self._client_gone = False
+        self._watch_stop = None
         self._scanbuf = bytearray()
         self._skip_scan = False
         try:
             self._post()
+        except ClientGone:
+            self.close_connection = True
+            self.outcome = "disconnected"
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             self.close_connection = True
             self.outcome = "disconnected"
+        except StreamTimeout:
+            log.warning("route=%s exceeded total_timeout", self.route_name)
+            try:
+                self._failure(
+                    {"message": "upstream request timed out", "type": "api_error"}
+                )
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                self.close_connection = True
+                self.outcome = "disconnected"
+            else:
+                self.outcome = "timeout"
         finally:
             if not isinstance(self.usage, dict):
                 self.usage = {}
             duration = time.monotonic() - self.started
             log.info(
-                "model=%r route=%s status=%s outcome=%s first_chunk_ms=%s duration_ms=%d input_tokens=%s output_tokens=%s",
+                "model=%r route=%s status=%s outcome=%s terminal=%s first_chunk_ms=%s duration_ms=%d input_tokens=%s output_tokens=%s",
                 self.model,
                 self.route_name,
                 self.status,
                 self.outcome,
+                self.sse_terminal,
                 self.first,
                 int(duration * 1000),
                 self.usage.get("input_tokens"),
@@ -270,12 +300,21 @@ class Handler(BaseHTTPRequestHandler):
             prepared = prepare_request(route, body, incoming, self.cfg)
         except ValueError as exc:
             return self._error(401, str(exc))
+        self.up_stream = bool(body.get("stream"))
+        if route.total_timeout:
+            self.deadline = self.started + route.total_timeout
         try:
             with upstream(self, route, prepared) as r:
                 self.status = r.status_code
-                self._forward(r)
+                self._start_watch(r)
+                try:
+                    self._forward(r)
+                finally:
+                    self._stop_watch()
         except UpstreamError as exc:
             self._failure(exc.detail)
+        except StreamTimeout:
+            raise
         except (
             requests.RequestException,
             ValueError,
@@ -285,6 +324,10 @@ class Handler(BaseHTTPRequestHandler):
             AttributeError,
             RecursionError,
         ) as exc:
+            if self._client_gone:
+                self.close_connection = True
+                self.outcome = "disconnected"
+                return
             log.warning(
                 "route=%s upstream exception=%s", route.name, type(exc).__name__
             )
@@ -294,6 +337,47 @@ class Handler(BaseHTTPRequestHandler):
                     "type": "api_error",
                 }
             )
+
+    def _start_watch(self, response):
+        """Close the upstream response if the client disconnects mid-stream."""
+        stop = threading.Event()
+        self._watch_stop = stop
+        self._client_gone = False
+        sock = self.connection
+
+        def watch():
+            while not stop.is_set():
+                try:
+                    ready, _, _ = select.select([sock], [], [], 0.25)
+                except (OSError, ValueError):
+                    return
+                if not ready:
+                    continue
+                try:
+                    data = sock.recv(1, socket.MSG_PEEK)
+                except (OSError, ValueError):
+                    return
+                if not data:
+                    self._client_gone = True
+                    try:
+                        response.close()
+                    except Exception:
+                        pass
+                    return
+                stop.wait(0.1)
+
+        threading.Thread(target=watch, daemon=True).start()
+
+    def _stop_watch(self):
+        ev = getattr(self, "_watch_stop", None)
+        if ev is not None:
+            ev.set()
+
+    def _check_stream_state(self):
+        if self._client_gone:
+            raise ClientGone()
+        if self.deadline is not None and time.monotonic() > self.deadline:
+            raise StreamTimeout()
 
     def _failure(self, error):
         self.outcome = "error"
@@ -388,8 +472,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         payload = s[5:].strip()
         if payload == b"[DONE]":
-            if self.sse_terminal is None:
-                self.sse_terminal = "done"
+            # [DONE] is only a terminal marker for Chat Completions streams.
+            # Responses streams end with response.completed/incomplete/...
+            if self.up_chat and self.sse_terminal is None:
+                self.sse_terminal = "completed"
             return
         if not any(
             marker in payload
@@ -415,17 +501,26 @@ class Handler(BaseHTTPRequestHandler):
         if kind == "response.completed":
             self.sse_terminal = "completed"
         elif kind == "response.incomplete":
-            self.sse_terminal = "incomplete"
-        elif kind in ("response.failed", "response.cancelled"):
-            self.sse_terminal = kind
-            self.outcome = "error"
+            resp = obj.get("response")
+            details = resp.get("incomplete_details") if isinstance(resp, dict) else None
+            reason = details.get("reason") if isinstance(details, dict) else None
+            self.sse_terminal = "filtered" if reason == "content_filter" else "incomplete"
+        elif kind == "response.failed":
+            self.sse_terminal = "failed"
+        elif kind == "response.cancelled":
+            self.sse_terminal = "cancelled"
         elif kind == "error" or obj.get("error"):
             self.sse_terminal = "failed"
-            self.outcome = "error"
         for choice in obj.get("choices") or []:
             if isinstance(choice, dict) and choice.get("finish_reason"):
                 if self.sse_terminal is None:
-                    self.sse_terminal = "completed"
+                    fr = choice["finish_reason"]
+                    if fr == "length":
+                        self.sse_terminal = "incomplete"
+                    elif fr == "content_filter":
+                        self.sse_terminal = "filtered"
+                    else:
+                        self.sse_terminal = "completed"
         usage = obj.get("usage")
         if not isinstance(usage, dict):
             resp = obj.get("response")
@@ -461,16 +556,24 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(r.status_code, r.content, ctype or "application/json", r.headers)
             self._start(r.headers)
             for chunk in iter_chunks(r):
+                self._check_stream_state()
                 self._chunk(chunk)
                 self._feed_scan(chunk)
             if self._scanbuf:
                 self._feed_scan(b"\n")
-            if self.sse_terminal is None:
+            self._check_stream_state()
+            term = self.sse_terminal
+            if term is None:
+                self.sse_terminal = "truncated"
                 self.outcome = "truncated"
                 log.warning(
                     "route=%s sse stream ended without a terminal event",
                     self.route_name,
                 )
+            elif term in ("failed", "cancelled"):
+                self.outcome = "error"
+            elif term in ("incomplete", "filtered", "truncated"):
+                self.outcome = term
             return self._end()
         if self.stream:
             self._start(r.headers)
@@ -486,6 +589,14 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("unexpected chat response format")
             tr = ResponseStream(self.model, self.namespaces)
             for event in tr.events(chunks):
+                self._check_stream_state()
+                typ = event.get("type")
+                if typ == "response.completed":
+                    self.sse_terminal = "completed"
+                elif typ == "response.incomplete":
+                    self.sse_terminal = "incomplete"
+                elif typ in ("response.failed", "response.cancelled"):
+                    self.sse_terminal = "failed"
                 if self.stream:
                     self._event(event)
             self.usage = tr.response.get("usage") or {}
@@ -504,10 +615,18 @@ class Handler(BaseHTTPRequestHandler):
             if self.stream:
                 self._chunk(tr.start().encode())
             for event in chunks:
+                self._check_stream_state()
+                typ = event.get("type")
+                if typ == "response.completed":
+                    self.sse_terminal = "completed"
+                elif typ == "response.incomplete":
+                    self.sse_terminal = "incomplete"
+                elif typ in ("response.failed", "response.cancelled"):
+                    self.sse_terminal = "failed"
                 if self.stream:
                     for piece in tr.process_object(event):
                         self._chunk(piece.encode())
-                if event.get("type") in ("response.completed", "response.incomplete"):
+                if typ in ("response.completed", "response.incomplete"):
                     self.usage = event["response"].get("usage") or {}
                     if self.stream:
                         break
@@ -536,6 +655,7 @@ class Handler(BaseHTTPRequestHandler):
             tr._chunk({}, finish=choice.get("finish_reason") or "stop", usage=usage).encode()
         )
         self._chunk(b"data: [DONE]\n\n")
+        self.sse_terminal = "completed"
 
 
 class RouterHTTPServer(ThreadingHTTPServer):

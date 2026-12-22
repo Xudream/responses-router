@@ -65,6 +65,7 @@ class Route:
     aliases: Dict[str, str] = field(default_factory=dict)
     reasoning: str = "auto"
     read_timeout: int = 900
+    total_timeout: int = 0
     attempts: int = 1
     params_drop: List[str] = field(default_factory=list)
     params_override: Dict[str, Any] = field(default_factory=dict)
@@ -250,6 +251,11 @@ def parse_config(data: dict) -> Config:
         override = params.get("override") or {}
         if not isinstance(override, dict):
             raise ConfigError("params.override must be a table")
+        protected = {"model", "stream", "input", "messages"} & set(override)
+        if protected:
+            raise ConfigError(
+                f"route {r['name']}: params.override cannot set protected keys {sorted(protected)}"
+            )
         rmap = r.get("reasoning_map") or {}
         if not isinstance(rmap, dict) or not all(
             isinstance(k, str) and isinstance(v, str) for k, v in rmap.items()
@@ -263,6 +269,9 @@ def parse_config(data: dict) -> Config:
         reasoning = r.get("reasoning", "auto")
         if reasoning not in ("auto", "drop", "keep"):
             raise ConfigError("invalid reasoning policy")
+        total_timeout = r.get("total_timeout", 0)
+        if type(total_timeout) is not int or total_timeout < 0:
+            raise ConfigError("total_timeout must be a non-negative integer")
         attempts = positive(r.get("attempts", 1), "attempts")
         if attempts > 3:
             raise ConfigError("attempts must be 1..3")
@@ -285,6 +294,7 @@ def parse_config(data: dict) -> Config:
                 reasoning=reasoning,
                 aliases={k.lower(): v for k, v in r.get("aliases", {}).items()},
                 read_timeout=positive(r.get("read_timeout", 900), "read_timeout"),
+                total_timeout=total_timeout,
                 attempts=attempts,
                 params_drop=[str(x) for x in drop],
                 params_override=dict(override),
