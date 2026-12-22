@@ -28,7 +28,8 @@ class Mock(BaseHTTPRequestHandler):
                 + "\n\n"
                 for x in events
             ).encode()
-            self.send_header("Content-Type", "text/event-stream")
+            if not getattr(self.server, "omit_ctype", False):
+                self.send_header("Content-Type", "text/event-stream")
         else:
             data = json.dumps(events).encode()
             self.send_header("Content-Type", "application/json")
@@ -76,6 +77,7 @@ class Gateway(unittest.TestCase):
     def setUp(self):
         self.up.received = []
         self.up.reply = (200, {})
+        self.up.omit_ctype = False
 
     def post(self, path="chat/completions", model="gpt-x", **args):
         return self.client.post(
@@ -399,6 +401,20 @@ class Gateway(unittest.TestCase):
             any("input_tokens=5" in line and "output_tokens=2" in line for line in cm.output),
             cm.output,
         )
+
+    def test_sse_without_content_type(self):
+        self.up.omit_ctype = True
+        self.up.reply = (
+            200,
+            [
+                {"type": "response.output_text.delta", "delta": "hi"},
+                {"type": "response.completed", "response": {
+                    "output": [], "usage": {"input_tokens": 1, "output_tokens": 1}}},
+            ],
+        )
+        data = self.post("responses", input="hi", stream=True).content.decode()
+        self.assertIn("response.output_text.delta", data)
+        self.assertIn("response.completed", data)
 
     def test_router_key_bearer(self):
         with (

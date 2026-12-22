@@ -186,6 +186,7 @@ class Handler(BaseHTTPRequestHandler):
         self.outcome = "ok"
         self.model = None
         self.route_name = "-"
+        self.up_stream = False
         try:
             self._post()
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
@@ -247,6 +248,7 @@ class Handler(BaseHTTPRequestHandler):
                 body = to_chat(body, self.namespaces)
             if route.preset == "chatgpt":
                 body["stream"] = True
+            self.up_stream = bool(body.get("stream"))
         except ValueError as exc:
             return self._error(400, str(exc))
         except (KeyError, TypeError, AttributeError, IndexError):
@@ -369,17 +371,22 @@ class Handler(BaseHTTPRequestHandler):
             self._set_usage(obj.get("usage"))
 
     def _forward(self, r):
-        ctype = r.headers.get("Content-Type", "application/json")
+        ctype = r.headers.get("Content-Type") or ""
         if r.status_code >= 400:
             self.outcome = "error"
-            return self._send(r.status_code, r.content, ctype, r.headers)
+            return self._send(r.status_code, r.content, ctype or "application/json", r.headers)
         if not 200 <= r.status_code < 300:
             raise ValueError("redirect not allowed")
-        sse = "text/event-stream" in ctype.lower()
+        # ChatGPT 后端有些响应不带 Content-Type（实际是 text/event-stream），
+        # 这时按我们发给上游的 stream 标志判断
+        if ctype:
+            sse = "text/event-stream" in ctype.lower()
+        else:
+            sse = bool(self.up_stream)
         if self.chat == self.up_chat and sse == self.stream:
             if not sse:
                 self._scan_json_usage(r.content)
-                return self._send(r.status_code, r.content, ctype, r.headers)
+                return self._send(r.status_code, r.content, ctype or "application/json", r.headers)
             self._start(r.headers)
             buf = b""
             for chunk in r.iter_content(chunk_size=None):
