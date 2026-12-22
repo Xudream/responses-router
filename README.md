@@ -2,7 +2,7 @@
 
 A tiny local gateway that routes **OpenAI Responses API** (and **Chat Completions**) requests to different providers by **model name** — so one `base_url` covers a ChatGPT subscription, DeepSeek, or any OpenAI-compatible endpoint, and clients like Codex can switch models across providers **inside one conversation**.
 
-Single Python file-ish project, one dependency (`requests`), no database, no Docker required. ~200 lines of core logic you can read in one sitting.
+Small single-package project: one runtime dependency (`requests`), no database, no Docker. The whole source is a few thousand lines and easy to audit.
 
 ## Why
 
@@ -30,7 +30,10 @@ It also works for any other client that speaks the OpenAI Responses or Chat Comp
 - Built-in presets:
   - `chatgpt` — ChatGPT-subscription quirks handled: forces `store:false`, drops reasoning items that backend did not generate (they cause HTTP 400 when the history came from another provider), forwards `originator` / `session-id` / `thread-id`
   - `generic` — everything else
-- Streaming SSE relay with chunked transfer
+- Streaming SSE relay with chunked transfer; unbuffered first-byte delivery
+- Cancellation, timeouts and retries — client disconnect or an expired `total_timeout` aborts the upstream request promptly; HTTP 429/503 retries before output
+- Per-route parameter compatibility: `params.drop`, `params.override`, `reasoning_map`
+- Logging with per-request `outcome` / `terminal` / `first_chunk_ms` / usage
 
 ## Install
 
@@ -143,7 +146,7 @@ Matching protocols pass through. The bridge supports text, image URLs, parallel 
 - Generic routes default to `auth = "none"`. Set `passthrough` explicitly to forward credentials. The ChatGPT preset still defaults to passthrough. Omitting `proxy` selects a direct connection.
 - First match wins, including aliases. Aliases appear in the model list. Place specific patterns first. Validation warns about common shadowing cases but cannot detect every glob overlap.
 - Prefer loopback. Other binds require `[server]` option `token_env` naming an environment variable. When configured, every endpoint requires the router key in the `X-Router-Key` header or `Authorization: Bearer <key>`. Use TLS for external access. When the router key arrives as `Authorization: Bearer`, that header is stripped before routing (never forwarded upstream). Defaults are `max_body_bytes = 33554432` and `max_connections = 64`.
-- Per route, `read_timeout` limits upstream idle time in seconds. The `total_timeout` budget starts at request entry and covers connection setup, response headers, retry delays and body reads (seconds, default 0 disables it). Expiry returns HTTP 504 before headers or an error event during streaming. Set `attempts` to 1–3. Only HTTP 429 and 503 are retried before output. A Retry-After date or delay over 10 seconds is relayed immediately. No automatic provider switching. If the client disconnects while streaming, the upstream request is aborted promptly (outcome `disconnected`).
+- Per route, `read_timeout` limits upstream idle time in seconds. The `total_timeout` budget starts at request entry and covers connection setup, response headers, retry delays and body reads (seconds, default 0 disables it). Expiry returns HTTP 504 before headers or an error event during streaming. Set `attempts` to 1–3. Only HTTP 429 and 503 are retried before output. A Retry-After date or delay over 10 seconds is relayed immediately. No automatic provider switching. If the client disconnects while waiting for headers or while streaming, the upstream request is aborted promptly (outcome `disconnected`).
 - Each request logs `outcome` and `terminal`: `ok`/`completed`, `incomplete` (`response.incomplete` or chat `finish_reason=length`), `filtered` (`content_filter`), `error` (`failed`/`cancelled`/HTTP error), `truncated` (stream ended without a terminal event, including a Responses stream that only sent `[DONE]`), `timeout`, or `disconnected`.
 - Responses routes support `reasoning` policies `auto` (default ChatGPT heuristic), `drop` (remove all historical reasoning items), and `keep`.
 - Reload routes with `kill -HUP <PID>` on Unix. Invalid config leaves active routes unchanged. Restart to change host, port, connection limit or token variable name. These commands only inspect local configuration.
@@ -188,6 +191,7 @@ responses-router explain fast
 - **ChatGPT backend is not officially documented.** The router targets the same endpoint Codex uses (`https://chatgpt.com/backend-api/codex/responses`) and works with a ChatGPT subscription login. Endpoints and validation rules may change with OpenAI releases; follow Codex updates.
 - **Foreign reasoning items** — when a thread's history was produced by another provider (DeepSeek etc.) and you continue it on ChatGPT, the backend returns `Invalid 'input[N].content': array too long... max length 0` or `invalid_encrypted_content`. The `chatgpt` preset drops such reasoning items automatically (keeps only items with empty `content` and long `encrypted_content`).
 - **`store: false` is required** by the ChatGPT Codex backend; `input` must be a list of items.
+- **Client disconnect detection uses the downstream FIN/EOF.** Clients that half-close the write side right after sending the request (rare: `nc -N`, some custom proxies) are treated as cancelled; standard clients (Codex, curl, requests, nginx) keep the socket open and are unaffected.
 - **Chat Completions → Responses parameter mapping** — forwarded: `temperature`, `top_p`, `max_tokens`/`max_completion_tokens` → `max_output_tokens`, `tools`, `tool_choice`, `parallel_tool_calls`, `top_logprobs`, `user`, `metadata`, `store`, `truncation`, `service_tier`, `reasoning_effort`, `response_format` → `text.format`. Chat-only fields without a standard Responses equivalent (`stop`, `logit_bias`, `logprobs`, `presence_penalty`, `frequency_penalty`, `seed`) are not forwarded; use `params.override` / `params.drop` per route when an upstream needs specific values or rejects certain fields.
 
 ## Development
@@ -205,7 +209,7 @@ src/responses_router/
   transforms.py  route matching, auth headers, chatgpt preset
   translate.py   chat.completions <-> Responses translation & SSE translator
   bridge.py      Responses clients on Chat upstreams
-  transport.py   connection reuse and retry policy
+  transport.py   interruptible upstream exchange: streaming, cancellation, deadlines, pooling, retries
   server.py      ThreadingHTTPServer handler
   cli.py         `responses-router serve|init`
 ```

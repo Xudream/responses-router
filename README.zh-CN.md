@@ -30,7 +30,10 @@ Codex ──► http://127.0.0.1:8799 ──┬─ deepseek-*  ──► https:/
 - 内置 preset：
   - `chatgpt` — 处理 ChatGPT 订阅后端的坑：强制 `store:false`、丢弃非它生成的 reasoning 项（历史来自别的厂商时会被后端 400）、透传 `originator` / `session-id` / `thread-id`
   - `generic` — 其余原样透传
-- SSE 流式 chunked 转发
+- SSE 流式 chunked 转发，首包即时输出不缓冲
+- 取消、超时与重试 — 客户端断开或 `total_timeout` 到期会尽快中止上游请求；输出前对 HTTP 429/503 重试
+- 路由级参数适配：`params.drop`、`params.override`、`reasoning_map`
+- 日志记录每次请求的 `outcome` / `terminal` / `first_chunk_ms` / token 用量
 
 ## 安装
 
@@ -142,7 +145,7 @@ attempts = 1
 - 普通路由默认 `auth = "none"`。如需转发客户端令牌，显式选择 `passthrough`。ChatGPT 预设仍默认透传。未设置 `proxy` 时直连。
 - 首个匹配的路由生效。别名也参与匹配并显示在模型列表中。将具体规则放在宽泛规则前。配置检查会提示常见遮挡，不能穷举所有 glob 交集。
 - 默认使用回环地址。非回环监听必须配置 `[server]` 的 `token_env`，值为保存密钥的环境变量名。启用后所有端点都要求路由密钥：`X-Router-Key` 请求头或 `Authorization: Bearer <key>`。外部网络请另外配置 TLS。用 `Authorization: Bearer` 提供路由密钥时，该请求头会在路由前被剥离（不会转发给上游）。默认 `max_body_bytes = 33554432`，`max_connections = 64`。
-- `read_timeout` 限制上游连续无数据的秒数。`total_timeout` 从请求开始计时，连接、等待响应头、重试等待和读取响应体共享这一时限（秒，默认 0 表示关闭）。超时时，未发出响应头的请求返回 HTTP 504，已开始的流发送错误事件。`attempts` 可设为 1 到 3，仅重试尚未向客户端输出的 HTTP 429 和 503。若上游指定超过 10 秒或日期形式的 Retry-After，直接返回给客户端。不会自动切换厂商。流式输出期间客户端断开连接时，上游请求会尽快中止（日志 outcome 记为 `disconnected`）。
+- `read_timeout` 限制上游连续无数据的秒数。`total_timeout` 从请求开始计时，连接、等待响应头、重试等待和读取响应体共享这一时限（秒，默认 0 表示关闭）。超时时，未发出响应头的请求返回 HTTP 504，已开始的流发送错误事件。`attempts` 可设为 1 到 3，仅重试尚未向客户端输出的 HTTP 429 和 503。若上游指定超过 10 秒或日期形式的 Retry-After，直接返回给客户端。不会自动切换厂商。等待响应头或流式输出期间客户端断开连接时，上游请求都会尽快中止（日志 outcome 记为 `disconnected`）。
 - 每次请求的日志包含 `outcome` 与 `terminal`：`ok`/`completed`、`incomplete`（`response.incomplete` 或 chat `finish_reason=length`）、`filtered`（`content_filter`）、`error`（`failed`/`cancelled`/HTTP 错误）、`truncated`（流结束时缺少终止事件，包括 Responses 流只发送了 `[DONE]`）、`timeout`、`disconnected`。
 - Responses 路由的 `reasoning` 可选 `auto`（默认，ChatGPT 使用启发式过滤）、`drop`（移除所有历史推理项）或 `keep`（保留）。
 - Unix 下使用 `kill -HUP <PID>` 重新加载路由。配置无效时继续使用原配置。监听地址、端口、连接上限和鉴权环境变量名变动需重启。以下诊断命令只检查本地配置，不调用厂商。
@@ -187,6 +190,7 @@ responses-router explain fast
 - **ChatGPT 后端没有公开文档。** 路由器用的是 Codex 自己在用的端点（`https://chatgpt.com/backend-api/codex/responses`），配合 ChatGPT 订阅登录使用。OpenAI 改规则时可能失效。
 - **跨厂商 reasoning 项**：历史里有其他厂商（DeepSeek 等）生成的 reasoning 项、再切到 ChatGPT 时，后端会返回 `Invalid 'input[N].content': array too long... max length 0` 或 `invalid_encrypted_content`。`chatgpt` preset 会自动丢弃这类 reasoning 项（只保留 `content` 为空且 `encrypted_content` 很长的）。
 - ChatGPT Codex 后端**要求 `store: false`**，且 `input` 必须是 list。
+- **客户端断开检测依赖下游 FIN/EOF。** 发完请求立刻半关闭写侧的客户端（少见：`nc -N`、个别自写代理）会被当作取消处理；Codex、curl、requests、nginx 等标准客户端会保持连接，不受影响。
 - **Chat Completions → Responses 参数映射**：透传 `temperature`、`top_p`、`max_tokens`/`max_completion_tokens` → `max_output_tokens`、`tools`、`tool_choice`、`parallel_tool_calls`、`top_logprobs`、`user`、`metadata`、`store`、`truncation`、`service_tier`、`reasoning_effort`、`response_format` → `text.format`；Responses 没有标准对应字段的 Chat 参数（`stop`、`logit_bias`、`logprobs`、`presence_penalty`、`frequency_penalty`、`seed`）不会透传，可用路由级 `params.override` / `params.drop` 按上游需要强制设置或剔除字段。
 
 ## 开发
