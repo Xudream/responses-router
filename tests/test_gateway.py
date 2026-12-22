@@ -1,0 +1,412 @@
+import json
+import os
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
+
+import requests
+
+from responses_router.config import ConfigError, load_config, parse_config
+from responses_router.server import make_server
+from responses_router.translate import chat_to_responses
+
+
+class Mock(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.received.append((self.path, body, self.headers))
+        status, events = self.server.reply
+        self.send_response(status)
+        if isinstance(events, list):
+            data = "".join(
+                "data: "
+                + (json.dumps(x, ensure_ascii=False) if isinstance(x, dict) else x)
+                + "\n\n"
+                for x in events
+            ).encode()
+            self.send_header("Content-Type", "text/event-stream")
+        else:
+            data = json.dumps(events).encode()
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Retry-After", "3")
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class Gateway(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        def start(s):
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+            cls.addClassCleanup(s.server_close)
+            cls.addClassCleanup(s.shutdown)
+            return "http://127.0.0.1:%d" % s.server_port
+
+        cls.up = ThreadingHTTPServer(("127.0.0.1", 0), Mock)
+        url = start(cls.up)
+        cls.cfg = parse_config(
+            {
+                "routes": [
+                    dict(
+                        name="native",
+                        match=["gpt-*"],
+                        url=url + "/responses",
+                        models=["gpt-x"],
+                    ),
+                    dict(
+                        name="local",
+                        match=["local-*"],
+                        url=url + "/chat/completions",
+                        protocol="chat_completions",
+                        aliases={"fast": "local-v1"},
+                    ),
+                ]
+            }
+        )
+        cls.base = start(make_server(cls.cfg, port=0))
+        cls.client = requests.Session()
+        cls.client.trust_env = False
+        cls.addClassCleanup(cls.client.close)
+
+    def setUp(self):
+        self.up.received = []
+        self.up.reply = (200, {})
+
+    def post(self, path="chat/completions", model="gpt-x", **args):
+        return self.client.post(
+            self.base + "/v1/" + path,
+            json=dict(model=model, **args),
+            headers={"Authorization": "Bearer dummy"},
+            timeout=3,
+        )
+
+    def test_utf8_and_length(self):
+        resp = {
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [
+                {
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": "你好"}],
+                }
+            ],
+        }
+        self.up.reply = (
+            200,
+            [
+                {"type": "response.output_text.delta", "delta": "你好"},
+                {"type": "response.incomplete", "response": resp},
+            ],
+        )
+        choice = self.post(messages=[]).json()["choices"][0]
+        self.assertEqual(choice["message"]["content"], "你好")
+        self.assertEqual(choice["finish_reason"], "length")
+        data = self.post(messages=[], stream=True).content.decode()
+        self.assertIn("你好", data)
+        self.assertIn('"length"', data)
+
+    def test_failure(self):
+        for events in [
+            [
+                {
+                    "type": "response.failed",
+                    "response": {"error": {"message": "failed!"}},
+                }
+            ],
+            [],
+            ["bad json"],
+        ]:
+            self.up.reply = (200, events)
+            data = self.post(messages=[], stream=True).content.decode()
+            self.assertNotIn("[DONE]", data)
+            self.assertIn('"error"', data)
+            self.assertEqual(self.post(messages=[]).status_code, 502)
+
+    def test_isolation(self):
+        self.up.reply = (429, {"error": {"message": "busy"}})
+        r = self.post("responses", input="test")
+        self.assertEqual(r.status_code, 429)
+        self.assertNotIn("Authorization", self.up.received[-1][2])
+        self.assertEqual(r.headers["Retry-After"], "3")
+
+    def test_parts(self):
+        msg = dict(role="user", content=[dict(type="text", text="你好")])
+        self.assertEqual(
+            chat_to_responses({"messages": [msg]})["input"][0]["content"][0]["text"],
+            "你好",
+        )
+
+    def test_bad_explicit_path(self):
+        with patch.dict(os.environ, RESPONSES_ROUTER_CONFIG="examples/config.toml"):
+            with self.assertRaises(ConfigError):
+                load_config("/nonexistent/missing.toml")
+
+    def test_parallel_tools_and_history(self):
+        def chunk(delta, finish=None):
+            return dict(choices=[dict(index=0, delta=delta, finish_reason=finish)])
+
+        calls = [
+            dict(
+                index=i,
+                id=f"call{i}",
+                type="function",
+                function=dict(name="read", arguments='{"n":'),
+            )
+            for i in (0, 1)
+        ]
+        args = [dict(index=i, function=dict(arguments=str(i) + "}")) for i in (1, 0)]
+        self.up.reply = (
+            200,
+            [
+                chunk(dict(content="读文件")),
+                chunk(dict(tool_calls=calls)),
+                chunk(dict(tool_calls=args)),
+                chunk({}, "tool_calls"),
+                dict(choices=[], usage=dict(prompt_tokens=12, completion_tokens=8)),
+                "[DONE]",
+            ],
+        )
+        result = self.post(
+            "responses",
+            "FAST",
+            stream=True,
+            input="go",
+            tools=[dict(type="function", name="read", parameters={"type": "object"})],
+        )
+        events = [
+            json.loads(line[6:])
+            for line in result.content.decode().splitlines()
+            if line.startswith("data: ")
+        ]
+        self.assertEqual(
+            [e["sequence_number"] for e in events], list(range(len(events)))
+        )
+        self.assertEqual(events[0]["response"]["output"], [])
+        self.assertEqual(events[-1]["type"], "response.completed")
+        response = events[-1]["response"]
+        self.assertEqual(response["usage"]["total_tokens"], 20)
+        items = response["output"]
+        self.assertEqual([json.loads(c["arguments"])["n"] for c in items[1:]], [0, 1])
+        path, sent, headers = self.up.received[-1]
+        self.assertEqual(path, "/chat/completions")
+        self.assertEqual(sent["model"], "local-v1")
+        self.assertEqual(sent["tools"][0]["function"]["name"], "read")
+        self.up.reply = (
+            200,
+            dict(choices=[dict(message=dict(content="完成"), finish_reason="stop")]),
+        )
+        history = items + [
+            dict(type="function_call_output", call_id=f"call{i}", output="ok")
+            for i in (1, 0)
+        ]
+        r = self.post("responses", "fast", input=history)
+        self.assertEqual(r.json()["output"][0]["content"][0]["text"], "完成")
+        msgs = self.up.received[-1][1]["messages"]
+        self.assertEqual(len(msgs[1]["tool_calls"]), 2)
+        self.assertEqual([m["tool_call_id"] for m in msgs[2:]], ["call1", "call0"])
+
+    def test_invalid_history(self):
+        for args in (
+            dict(previous_response_id="foreign"),
+            dict(
+                input=[dict(type="function_call_output", call_id="lost", output="ok")]
+            ),
+            dict(tools=[dict(type="web_search")]),
+        ):
+            self.assertEqual(self.post("responses", "fast", **args).status_code, 400)
+        self.assertFalse(self.up.received)
+
+    def test_chat_truncation(self):
+        self.up.reply = (
+            200,
+            [
+                dict(choices=[dict(delta=dict(content="partial"), finish_reason=None)]),
+                "[DONE]",
+            ],
+        )
+        data = self.post("responses", "fast", stream=True, input="go").content.decode()
+        self.assertIn("event: error", data)
+        self.assertNotIn("response.completed", data)
+
+    def test_native_chat(self):
+        self.up.reply = (
+            200,
+            dict(choices=[dict(message=dict(content="test"), finish_reason="stop")]),
+        )
+        self.assertEqual(self.post(model="fast", messages=[]).json(), self.up.reply[1])
+        self.assertNotIn("input", self.up.received[0][1])
+
+    def test_models(self):
+        models = self.client.get(self.base + "/v1/models", timeout=3).json()["data"]
+        self.assertEqual([x["id"] for x in models], ["gpt-x", "fast"])
+
+    def test_validation(self):
+        for extra in (
+            dict(protocol="unknown"),
+            dict(models="x"),
+            dict(auth="bad"),
+            dict(typo=True),
+            dict(attempts=10),
+        ):
+            with self.assertRaises(ConfigError):
+                parse_config(
+                    dict(
+                        routes=[
+                            dict(
+                                name="bad",
+                                match=["*"],
+                                url="http://example.test",
+                                **extra,
+                            )
+                        ]
+                    )
+                )
+        with self.assertRaises(ConfigError):
+            make_server(self.cfg, host="0.0.0.0", port=0)
+
+    def test_namespace_roundtrip(self):
+        tools = [
+            dict(
+                type="namespace",
+                name="files",
+                tools=[dict(type="function", name="read")],
+            ),
+            dict(type="web_search"),
+        ]
+        fn = dict(name="files__read", arguments="{}")
+        self.up.reply = (
+            200,
+            dict(
+                choices=[
+                    dict(
+                        message=dict(tool_calls=[dict(id="call1", function=fn)]),
+                        finish_reason="tool_calls",
+                    )
+                ]
+            ),
+        )
+        item = self.post(
+            "responses", "fast", input="hi", tools=tools, tool_choice="auto"
+        ).json()["output"][0]
+        self.assertEqual((item["namespace"], item["name"]), ("files", "read"))
+        self.assertEqual(
+            self.up.received[-1][1]["tools"][0]["function"]["name"], "files__read"
+        )
+        self.post(
+            "responses",
+            "fast",
+            input=[
+                item,
+                dict(type="function_call_output", call_id="call1", output="ok"),
+            ],
+            tools=tools,
+        )
+        self.assertEqual(
+            self.up.received[-1][1]["messages"][0]["tool_calls"][0]["function"], fn
+        )
+        self.assertEqual(
+            self.post(
+                "responses",
+                "fast",
+                input="hi",
+                tools=tools,
+                tool_choice=dict(type="web_search"),
+            ).status_code,
+            400,
+        )
+
+    def test_chatgpt_input(self):
+        with patch.object(self.cfg.routes[0], "preset", "chatgpt"):
+            self.up.reply = (
+                200,
+                [dict(type="response.completed", response=dict(output=[]))],
+            )
+            self.assertEqual(self.post("responses", input="hello").status_code, 200)
+            payload = self.up.received[-1][1]
+            self.assertEqual(payload["input"][0]["content"][0]["text"], "hello")
+            self.assertTrue(payload["stream"])
+            self.assertFalse(payload["store"])
+
+    def test_limits_and_key(self):
+        with patch.object(self.cfg, "max_body_bytes", 2):
+            self.assertEqual(self.post("responses", input="hi").status_code, 413)
+        with (
+            patch.dict(os.environ, TEST_ROUTER_TOKEN="mock"),
+            patch.object(self.cfg, "token_env", "TEST_ROUTER_TOKEN"),
+        ):
+            denied = self.post("responses", input="hi")
+            self.assertEqual(denied.status_code, 401)
+            self.assertEqual(denied.headers["Connection"], "close")
+            r = self.client.post(
+                self.base + "/responses",
+                json=dict(model="gpt-x", input="hi"),
+                headers={"X-Router-Key": "mock"},
+                timeout=3,
+            )
+            self.assertEqual(r.status_code, 200)
+            self.assertNotIn("X-Router-Key", self.up.received[-1][2])
+
+    def test_retry_policy(self):
+        with (
+            patch.object(self.cfg.routes[0], "attempts", 2),
+            patch("responses_router.transport.time.sleep") as sleep,
+        ):
+            self.up.reply = (429, dict(error=dict(message="busy")))
+            self.assertEqual(self.post("responses", input="hi").status_code, 429)
+            self.assertEqual(len(self.up.received), 2)
+            sleep.assert_called_once_with(3)
+
+    def test_snapshot_only(self):
+        item = dict(
+            type="function_call",
+            call_id="tool-id",
+            name="read",
+            arguments='{"path":"test"}',
+        )
+        self.up.reply = (
+            200,
+            [dict(type="response.completed", response=dict(output=[item]))],
+        )
+        parts = self.post(stream=True, messages=[]).content.decode().splitlines()
+        first = json.loads(parts[2][6:])["choices"][0]["delta"]["tool_calls"][0]
+        self.assertEqual(first["function"]["arguments"], item["arguments"])
+        self.assertEqual(first["id"], item["call_id"])
+
+    def test_shadow_warning(self):
+        cfg = parse_config(
+            {
+                "routes": [
+                    dict(name="broad", match=["gpt-*"], url="https://example.test"),
+                    dict(name="specific", match=["gpt-5*"], url="https://example.test"),
+                ]
+            }
+        )
+        self.assertTrue(
+            any("shadowed by broad" in warning for warning in cfg.warnings())
+        )
+
+    def test_cli_alias(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from responses_router.cli import main
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test.toml"
+            path.write_text(
+                '[[routes]]\nname="local"\nurl="http://127.0.0.1:8000/v1/chat/completions"\nprotocol="chat_completions"\nmatch=["local-*"]\naliases={ fast="local-v1" }\n',
+                encoding="utf-8",
+            )
+            output = StringIO()
+            with redirect_stdout(output):
+                for cmd in (["validate"], ["doctor"], ["models"], ["explain", "FAST"]):
+                    self.assertEqual(main([*cmd, "-c", str(path)]), 0)
+            self.assertIn("target=local-v1", output.getvalue())
+            self.assertIn("protocol=chat_completions", output.getvalue())

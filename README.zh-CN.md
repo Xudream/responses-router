@@ -20,8 +20,8 @@ Codex ──► http://127.0.0.1:8799 ──┬─ deepseek-*  ──► https:/
 
 ## 功能
 
-- `POST /v1/responses` — 透传到命中的上游
-- `POST /v1/chat/completions` — **桥接**到 Responses 上游（支持流式/非流式，支持 tools / tool_calls）
+- `POST /v1/responses` — 支持原生 Responses 和仅提供 Chat Completions 的上游
+- `POST /v1/chat/completions` — 原生转发或桥接到 Responses，支持流式和函数调用
 - `GET /v1/models` — 返回路由里声明的模型
 - `GET /health`
 - 按模型名 glob 路由（`deepseek-*`、`gpt-*`、`o[1-9]*` …）
@@ -41,7 +41,7 @@ pipx install .
 # 或: pip install .
 ```
 
-要求 Python >= 3.9 与 `requests`。Python < 3.11 需要 `tomli`：`pip install "responses-router[toml]"`，否则用标准库 `tomllib`。
+要求 Python >= 3.9。依赖会自动安装。
 
 ## 快速开始
 
@@ -66,13 +66,6 @@ auth = "bearer"
 api_key_env = "DEEPSEEK_API_KEY"
 models = ["deepseek-flash", "deepseek-v4-pro"]
 
-[[routes]]
-name = "chatgpt"
-match = ["gpt-*", "codex-*", "o[1-9]*"]
-url = "https://chatgpt.com/backend-api/codex/responses"
-preset = "chatgpt"
-auth = "passthrough"
-
 # 任意 OpenAI 兼容的 Responses 端点
 # [[routes]]
 # name = "openai"
@@ -81,6 +74,14 @@ auth = "passthrough"
 # auth = "bearer"
 # api_key_env = "OPENAI_API_KEY"
 # proxy = "system"
+
+[[routes]]
+name = "chatgpt"
+match = ["gpt-*", "codex-*", "o[1-9]*"]
+url = "https://chatgpt.com/backend-api/codex/responses"
+preset = "chatgpt"
+auth = "passthrough"
+
 ```
 
 ### 配合 Codex
@@ -111,18 +112,53 @@ from openai import OpenAI
 client = OpenAI(base_url="http://127.0.0.1:8799/v1", api_key="unused")
 
 r = client.responses.create(model="deepseek-flash", input="hello")            # Responses API
-r = client.chat.completions.create(model="gpt-6.1-sol",
+r = client.chat.completions.create(model="deepseek-flash",
                                    messages=[{"role": "user", "content": "hello"}])  # Chat Completions（桥接）
 ```
 
-（走 ChatGPT 订阅路由时，客户端需自带 ChatGPT 的 `Authorization` 头——例如 Codex 的 `requires_openai_auth`；或者路由器回退读 `~/.codex/auth.json` 里的 token。）
+（ChatGPT 路由会优先转发客户端的 Authorization。SDK 的占位密钥也会被转发，只有未发送该头时才会回退到本地 Codex 登录。）
+
+## 接入仅支持 Chat Completions 的模型
+
+在配置末尾追加以下路由。将 URL 和 `local-v1` 改成实际端点和模型名。Codex 继续使用 `wire_api = "responses"`，选择模型 `fast` 即可。
+
+```toml
+[[routes]]
+name = "local"
+match = ["local-*"]
+protocol = "chat_completions"
+url = "http://127.0.0.1:8000/v1/chat/completions"
+auth = "none"
+aliases = { fast = "local-v1" }
+read_timeout = 900
+attempts = 1
+```
+
+同协议请求直接转发。跨协议支持文本、图片 URL、函数工具、并行调用和流式参数。Chat 上游需要完整历史，无法解析 `previous_response_id`、`conversation` 或加密推理。命名空间函数会转换为 `namespace__name`。自动选择工具时，如有可用函数，会跳过网页搜索等不兼容工具。强制使用不支持的工具时返回 400。切换厂商时，请确认目标厂商可以接收会话历史。
+
+### 升级和诊断
+
+- 配置按 `--config`、`RESPONSES_ROUTER_CONFIG`、用户配置文件的顺序选择。显式指定的文件不存在会报错。项目目录配置请使用 `serve -c ./responses-router.toml`。
+- 普通路由默认 `auth = "none"`。如需转发客户端令牌，显式选择 `passthrough`。ChatGPT 预设仍默认透传。未设置 `proxy` 时直连。
+- 首个匹配的路由生效。别名也参与匹配并显示在模型列表中。将具体规则放在宽泛规则前。配置检查会提示常见遮挡，不能穷举所有 glob 交集。
+- 默认使用回环地址。非回环监听必须配置 `[server]` 的 `token_env`，值为保存密钥的环境变量名。启用后所有端点都要求 `X-Router-Key` 请求头。外部网络请另外配置 TLS。默认 `max_body_bytes = 33554432`，`max_connections = 64`。
+- 路由的 `read_timeout` 是上游读取空闲秒数。`attempts` 可设为 1 到 3，仅重试尚未向客户端输出的 HTTP 429 和 503。若上游指定超过 10 秒或日期形式的 Retry-After，直接返回给客户端。不会自动切换厂商。
+- Responses 路由的 `reasoning` 可选 `auto`（默认，ChatGPT 使用启发式过滤）、`drop`（移除所有历史推理项）或 `keep`（保留）。
+- Unix 下使用 `kill -HUP <PID>` 重新加载路由。配置无效时继续使用原配置。监听地址、端口、连接上限和鉴权环境变量名变动需重启。以下诊断命令只检查本地配置，不调用厂商。
+
+```bash
+responses-router validate
+responses-router doctor
+responses-router models
+responses-router explain fast
+```
 
 ## 配置项
 
 ### `[server]`
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `host` | `127.0.0.1` | 监听地址（没有鉴权，保持回环） |
+| `host` | `127.0.0.1` | 监听地址（推荐保持回环） |
 | `port` | `8799` | 端口 |
 | `codex_home` | `$CODEX_HOME` 或 `~/.codex` | 读 `auth.json` 回退 token 的位置 |
 | `log_level` | `info` | `debug`/`info`/`warning` |
@@ -132,7 +168,7 @@ r = client.chat.completions.create(model="gpt-6.1-sol",
 |---|---|
 | `name` | 日志里的路由名 |
 | `match` | 模型名 glob 列表（不区分大小写，命中的第一个路由生效） |
-| `url` | 上游完整 URL（路由器不拼路径，写完整的 `/responses` 端点） |
+| `url` | 上游完整 URL（路由器不拼路径，写完整的 `/responses` 或 `/chat/completions` 端点） |
 | `preset` | `generic`（默认）或 `chatgpt`（store=false + reasoning 清理 + 头部透传） |
 | `auth` | `passthrough`（转发客户端 Authorization；`chatgpt` 下无头时回退 `~/.codex/auth.json`）、`bearer`、`none` |
 | `api_key_env` | 存 key 的环境变量名（推荐） |
@@ -146,13 +182,11 @@ r = client.chat.completions.create(model="gpt-6.1-sol",
 - **ChatGPT 后端没有公开文档。** 路由器用的是 Codex 自己在用的端点（`https://chatgpt.com/backend-api/codex/responses`），配合 ChatGPT 订阅登录使用。OpenAI 改规则时可能失效。
 - **跨厂商 reasoning 项**：历史里有其他厂商（DeepSeek 等）生成的 reasoning 项、再切到 ChatGPT 时，后端会返回 `Invalid 'input[N].content': array too long... max length 0` 或 `invalid_encrypted_content`。`chatgpt` preset 会自动丢弃这类 reasoning 项（只保留 `content` 为空且 `encrypted_content` 很长的）。
 - ChatGPT Codex 后端**要求 `store: false`**，且 `input` 必须是 list。
-- generic 路由原样透传，只有 `chatgpt` 路由做上述变换。
-- 本工具无鉴权，仅供本机单用户使用；务必绑在 `127.0.0.1`。
 
 ## 开发
 
 ```bash
-PYTHONPATH=src python -m unittest discover -s tests -v    # 14 个测试
+PYTHONPATH=src python -m unittest discover -s tests -v
 ```
 
 ## License

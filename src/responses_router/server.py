@@ -1,323 +1,440 @@
 """HTTP server: /v1/responses, /v1/chat/completions, /v1/models, /health."""
+
 from __future__ import annotations
 
+import hmac
 import json
 import logging
+import os
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
-from .config import Config, Route
-from .translate import (ChatStreamTranslator, chat_to_responses, iter_sse,
-                        responses_to_chat)
+from .bridge import ResponseStream, to_chat
+from .config import ConfigError
 from .transforms import match_route, prepare_request
+from .translate import (
+    ChatStreamTranslator,
+    chat_to_responses,
+    iter_sse,
+    responses_to_chat,
+)
+from .transport import new_session, upstream
 
 log = logging.getLogger("responses_router")
 
-UPSTREAM_TIMEOUT = (20, 900)
+
+class UpstreamError(Exception):
+    def __init__(self, detail):
+        self.detail = (
+            detail
+            if isinstance(detail, dict) and detail.get("message")
+            else {"message": "upstream failed", "type": "api_error"}
+        )
+
+
+def decoded(r, chat):
+    # SSE is always UTF-8, including text/event-stream without a charset.
+    for event, data in iter_sse(r.iter_lines(decode_unicode=False)):
+        if data == "[DONE]":
+            break
+        obj = json.loads(data)
+        if not isinstance(obj, dict):
+            raise ValueError("invalid event")
+        kind = obj.get("type") or event
+        if kind in ("error", "response.failed", "response.cancelled") or obj.get(
+            "error"
+        ):
+            raise UpstreamError(
+                obj.get("error")
+                or (obj.get("response") or {}).get("error")
+                or {"message": obj.get("message")}
+            )
+        if not chat and event and not obj.get("type"):
+            obj["type"] = event
+        yield obj
+
+
+def encode(obj):
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode()
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "responses-router"
+    timeout = 60
 
-    # -- plumbing ----------------------------------------------------------
-    @property
-    def cfg(self) -> Config:
-        return self.server.cfg  # type: ignore[attr-defined]
+    def handle(self):
+        try:
+            super().handle()
+        except (ConnectionResetError, BrokenPipeError):
+            self.close_connection = True
 
-    def log_message(self, fmt: str, *args: Any) -> None:
-        log.info("%s %s", self.address_string(), fmt % args)
+    def setup(self):
+        super().setup()
+        self.session = new_session()
 
-    def _read_body(self) -> bytes:
-        length = int(self.headers.get("Content-Length") or 0)
-        return self.rfile.read(length) if length > 0 else b""
+    def finish(self):
+        self.session.close()
+        super().finish()
 
-    def _send_json(self, code: int, obj: Any) -> None:
-        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    def log_message(self, fmt, *args):
+        log.debug("client=%s method=%s", self.address_string(), self.command)
+
+    def _json(self, code, obj):
+        self._send(code, encode(obj), "application/json")
+
+    def _send(self, code, data, ctype, headers=None):
         self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self._metadata(headers)
         self.end_headers()
-        try:
-            self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        self.wfile.write(data)
 
-    def _error(self, code: int, message: str, etype: str = "invalid_request_error",
-               param: Optional[str] = None) -> None:
-        self._send_json(code, {"error": {"message": message, "type": etype, "param": param}})
+    def _metadata(self, headers):
+        for name in (
+            "Retry-After",
+            "x-request-id",
+            "x-ratelimit-remaining-requests",
+            "x-ratelimit-remaining-tokens",
+        ):
+            if headers and name in headers:
+                self.send_header(name, headers[name])
 
-    def _write_chunk(self, chunk: bytes) -> None:
-        self.wfile.write(("%x\r\n" % len(chunk)).encode() + chunk + b"\r\n")
-        self.wfile.flush()
+    def _error(self, code, msg):
+        kind = (
+            "api_error"
+            if code >= 500
+            else "authentication_error"
+            if code == 401
+            else "invalid_request_error"
+        )
+        self._json(code, dict(error=dict(message=msg, type=kind, param=None)))
 
-    def _end_chunked(self) -> None:
-        try:
-            self.wfile.write(b"0\r\n\r\n")
-            self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+    def _authorize(self):
+        self.cfg = self.server.cfg
+        if self.cfg.token_env:
+            token = os.getenv(self.cfg.token_env)
+            if not token or not hmac.compare_digest(
+                token.encode(), self.headers.get("X-Router-Key", "").encode()
+            ):
+                self.close_connection = True
+                self._error(401, "invalid router key")
+                return False
+        return True
 
-    # -- routes ------------------------------------------------------------
-    def do_GET(self) -> None:
-        path = self.path.split("?", 1)[0].rstrip("/") or "/"
-        if path == "/health":
-            return self._send_json(200, {"ok": True, "service": "responses-router"})
-        if path in ("/models", "/v1/models"):
-            return self._models()
-        self._error(404, "not found: %s" % self.path, "not_found_error")
-
-    def _models(self) -> None:
-        seen = []
-        for route in self.cfg.routes:
-            for m in route.models:
-                if m not in seen:
-                    seen.append(m)
-        data = [{"id": m, "object": "model", "created": 0, "owned_by": "responses-router"} for m in seen]
-        self._send_json(200, {"object": "list", "data": data})
-
-    def do_POST(self) -> None:
+    def do_GET(self):
+        if not self._authorize():
+            return
         path = self.path.split("?", 1)[0].rstrip("/")
-        raw = self._read_body()
-        try:
-            body = json.loads(raw.decode("utf-8")) if raw else {}
-        except Exception:
-            return self._error(400, "request body is not valid JSON")
-        if not isinstance(body, dict):
-            return self._error(400, "request body must be a JSON object")
-        if path in ("/responses", "/v1/responses"):
-            return self._handle_responses(body)
-        if path in ("/chat/completions", "/v1/chat/completions"):
-            return self._handle_chat(body)
-        self._error(404, "not found: %s" % self.path, "not_found_error")
+        if path == "/health":
+            return self._json(200, dict(ok=True, service="responses-router"))
+        if path in ("/models", "/v1/models"):
+            data = [
+                dict(id=m, object="model", created=0, owned_by="responses-router")
+                for m in self.cfg.models()
+            ]
+            return self._json(200, dict(object="list", data=data))
+        self._error(404, "not found")
 
-    # -- helpers -----------------------------------------------------------
-    def _route_and_prepare(self, model: str, payload: dict) -> Optional[Tuple[Route, bytes, Dict[str, str], Optional[dict]]]:
-        route = match_route(self.cfg.routes, model)
-        if route is None:
-            self._error(400, "no route for model %r (check [[routes]] match patterns)" % model)
-            return None
-        try:
-            body, headers, proxies = prepare_request(route, payload, dict(self.headers.items()), self.cfg)
-        except ValueError as e:
-            self._error(401, str(e), "authentication_error")
-            return None
-        return route, body, headers, proxies
+    def _read(self):
+        if (
+            self.headers.get("Transfer-Encoding")
+            or len(self.headers.get_all("Content-Length", [])) != 1
+        ):
+            raise ValueError("a single Content-Length is required")
+        n = self.headers["Content-Length"]
+        if not n.isascii() or not n.isdigit() or len(n) > 12:
+            raise ValueError("invalid Content-Length")
+        if int(n) > self.cfg.max_body_bytes:
+            raise OverflowError()
+        data = self.rfile.read(int(n))
+        if len(data) != int(n):
+            raise ValueError("incomplete body")
+        body = json.loads(data.decode("utf-8"))
+        if (
+            not isinstance(body, dict)
+            or not isinstance(body.get("model"), str)
+            or not body["model"].strip()
+        ):
+            raise ValueError("model must be a nonempty string")
+        if not isinstance(body.get("stream", False), bool):
+            raise ValueError("stream must be boolean")
+        return body
 
-    def _post_upstream(self, route: Route, body: bytes, headers: Dict[str, str],
-                       proxies: Optional[dict]) -> Optional[requests.Response]:
+    def do_POST(self):
+        if not self._authorize():
+            return
+        self.status = None
+        self.started = time.monotonic()
+        self.streaming = False
+        self.first = None
+        self.usage = {}
+        self.outcome = "ok"
+        path = self.path.split("?", 1)[0].rstrip("/")
         try:
-            return requests.post(route.url, data=body, headers=headers, stream=True,
-                                 timeout=UPSTREAM_TIMEOUT, proxies=proxies)
-        except Exception as e:  # network error / proxy down
-            log.warning("upstream %s error: %r", route.name, e)
-            self._error(502, "upstream %s unreachable: %s" % (route.name, e), "api_error")
-            return None
+            body = self._read()
+        except OverflowError:
+            self.close_connection = True
+            return self._error(413, "request too large")
+        except (ValueError, RecursionError):
+            self.close_connection = True
+            return self._error(
+                400, "invalid JSON body, Content-Length, model or stream"
+            )
+        if path not in (
+            "/responses",
+            "/v1/responses",
+            "/chat/completions",
+            "/v1/chat/completions",
+        ):
+            return self._error(404, "not found")
+        self.chat = path.endswith("/chat/completions")
+        self.model = body["model"]
+        self.stream = body.get("stream", False)
+        route = match_route(self.cfg.routes, self.model)
+        if not route:
+            return self._error(400, "no route for model")
+        self.namespaces = {}
+        self.up_chat = route.protocol == "chat_completions"
+        try:
+            if self.chat and not isinstance(body.get("messages"), list):
+                raise ValueError("messages must be a list")
+            if self.chat and not self.up_chat:
+                if body.get("n", 1) != 1:
+                    raise ValueError("only n=1 supported on Responses routes")
+                body = chat_to_responses(body)
+                body["stream"] = True
+            elif not self.chat and self.up_chat:
+                body = to_chat(body, self.namespaces)
+            if route.preset == "chatgpt":
+                body["stream"] = True
+        except ValueError as exc:
+            return self._error(400, str(exc))
+        except (KeyError, TypeError, AttributeError, IndexError):
+            return self._error(400, "invalid message or tool format")
+        try:
+            prepared = prepare_request(
+                route, body, dict(self.headers.items()), self.cfg
+            )
+        except ValueError as exc:
+            return self._error(401, str(exc))
+        try:
+            with upstream(self, route, prepared) as r:
+                self.status = r.status_code
+                self._forward(r)
+        except UpstreamError as exc:
+            self._failure(exc.detail)
+        except (
+            requests.RequestException,
+            ValueError,
+            KeyError,
+            TypeError,
+            IndexError,
+            AttributeError,
+            RecursionError,
+        ) as exc:
+            log.warning(
+                "route=%s upstream exception=%s", route.name, type(exc).__name__
+            )
+            self._failure(
+                {
+                    "message": "upstream unavailable, invalid or truncated response",
+                    "type": "api_error",
+                }
+            )
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            self.close_connection = True
+            self.outcome = "disconnected"
+        finally:
+            if not isinstance(self.usage, dict):
+                self.usage = {}
+            duration = time.monotonic() - self.started
+            log.info(
+                "model=%r route=%s status=%s outcome=%s first_chunk_ms=%s duration_ms=%d input_tokens=%s output_tokens=%s",
+                self.model,
+                route.name,
+                getattr(self, "status", None),
+                self.outcome,
+                self.first,
+                int(duration * 1000),
+                self.usage.get("input_tokens"),
+                self.usage.get("output_tokens"),
+            )
 
-    def _relay_error(self, r: requests.Response) -> None:
-        try:
-            text = r.content.decode("utf-8", "replace")
-        except Exception:
-            text = ""
-        self.send_response(r.status_code)
-        self.send_header("Content-Type", r.headers.get("Content-Type", "application/json"))
-        self.send_header("Content-Length", str(len(text.encode())))
-        self.end_headers()
-        try:
-            self.wfile.write(text.encode())
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+    def _failure(self, error):
+        self.outcome = "error"
+        if self.streaming:
+            if self.chat:
+                self._chunk(b"data: " + encode({"error": error}) + b"\n\n")
+            else:
+                self._event(
+                    dict(
+                        type="error",
+                        code=error.get("code") or "server_error",
+                        message=error["message"],
+                        param=None,
+                        sequence_number=self.seq,
+                    )
+                )
+            self._end()
+        else:
+            self._json(502, {"error": error})
 
-    def _start_chunked_sse(self, code: int) -> None:
-        self.send_response(code)
-        self.send_header("Content-Type", "text/event-stream")
+    def _start(self, headers):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Transfer-Encoding", "chunked")
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self._metadata(headers)
         self.end_headers()
+        self.streaming = True
+        self.seq = 0
 
-    # -- /responses --------------------------------------------------------
-    def _handle_responses(self, body: dict) -> None:
-        model = str(body.get("model") or "")
-        prepared = self._route_and_prepare(model, body)
-        if not prepared:
+    def _chunk(self, data):
+        if not data:
             return
-        route, payload_bytes, headers, proxies = prepared
-        payload = json.loads(payload_bytes)
-        client_stream = bool(payload.get("stream"))
-        force_stream = route.preset == "chatgpt"  # that backend is SSE-friendly
-        if force_stream and not payload.get("stream"):
-            payload["stream"] = True
-            payload_bytes = json.dumps(payload).encode("utf-8")
+        if self.first is None:
+            self.first = int((time.monotonic() - self.started) * 1000)
+        self.wfile.write(b"%x\r\n" % len(data) + data + b"\r\n")
+        self.wfile.flush()
 
-        r = self._post_upstream(route, payload_bytes, headers, proxies)
-        if r is None:
-            return
+    def _event(self, event):
+        self._chunk(
+            b"event: " + event["type"].encode() + b"\ndata: " + encode(event) + b"\n\n"
+        )
+        self.seq += 1
+
+    def _end(self):
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
+        self.streaming = False
+
+    def _forward(self, r):
+        ctype = r.headers.get("Content-Type", "application/json")
         if r.status_code >= 400:
-            log.info("model=%s route=%s status=%s", model, route.name, r.status_code)
-            self._relay_error(r)
-            r.close()
-            return
-        ctype = r.headers.get("Content-Type", "")
-        log.info("model=%s route=%s status=%s", model, route.name, r.status_code)
-
-        if client_stream and "text/event-stream" in ctype:
-            self._relay_sse(r)
-            return
-
-        if "text/event-stream" in ctype:
-            # client asked non-stream but upstream is SSE -> aggregate
-            completed = self._collect_completed(r)
-            r.close()
-            if completed is None:
-                return self._error(502, "upstream stream ended without a response.completed event", "api_error")
-            return self._send_json(200, completed)
-
-        # plain JSON pass-through
-        data = r.content
-        r.close()
-        self.send_response(r.status_code)
-        self.send_header("Content-Type", ctype or "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        try:
-            self.wfile.write(data)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-
-    def _relay_sse(self, r: requests.Response) -> None:
-        self._start_chunked_sse(r.status_code)
-        try:
+            self.outcome = "error"
+            return self._send(r.status_code, r.content, ctype, r.headers)
+        if not 200 <= r.status_code < 300:
+            raise ValueError("redirect not allowed")
+        sse = "text/event-stream" in ctype.lower()
+        if self.chat == self.up_chat and sse == self.stream:
+            if not sse:
+                return self._send(r.status_code, r.content, ctype, r.headers)
+            self._start(r.headers)
             for chunk in r.iter_content(chunk_size=None):
-                if chunk:
-                    self._write_chunk(chunk)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        finally:
-            self._end_chunked()
-            r.close()
-
-    @staticmethod
-    def _collect_completed(r: requests.Response) -> Optional[dict]:
-        completed = None
-        try:
-            for event, data in iter_sse(r.iter_lines(decode_unicode=True)):
-                if not data:
-                    continue
-                try:
-                    obj = json.loads(data)
-                except Exception:
-                    continue
-                if (obj.get("type") or event) == "response.completed":
-                    completed = obj.get("response") or {}
-        except Exception:
-            pass
-        return completed
-
-    # -- /chat/completions bridge -----------------------------------------
-    def _handle_chat(self, body: dict) -> None:
-        model = str(body.get("model") or "")
-        client_stream = bool(body.get("stream"))
-        resp_payload = chat_to_responses(body)
-        resp_payload["model"] = model
-        resp_payload["stream"] = True  # always stream upstream, aggregate if needed
-
-        prepared = self._route_and_prepare(model, resp_payload)
-        if not prepared:
-            return
-        route, payload_bytes, headers, proxies = prepared
-
-        r = self._post_upstream(route, payload_bytes, headers, proxies)
-        if r is None:
-            return
-        if r.status_code >= 400:
-            log.info("model=%s route=%s status=%s", model, route.name, r.status_code)
-            self._relay_error(r)
-            r.close()
-            return
-        log.info("model=%s route=%s status=%s (chat bridge)", model, route.name, r.status_code)
-        ctype = r.headers.get("Content-Type", "")
-
-        if "text/event-stream" not in ctype:
-            # upstream returned a plain JSON response
-            try:
-                resp = json.loads(r.content.decode("utf-8", "replace"))
-            finally:
-                r.close()
-            chat = responses_to_chat(resp, model)
-            if client_stream:
-                self._stream_single_completion(chat)
+                self._chunk(chunk)
+            return self._end()
+        if self.stream:
+            self._start(r.headers)
+        if sse:
+            chunks = decoded(r, self.up_chat)
+        else:
+            obj = json.loads(r.content)
+            if obj.get("error") or obj.get("status") == "failed":
+                raise UpstreamError(obj.get("error"))
+            chunks = iter([obj])
+        if self.up_chat:
+            if self.chat:
+                raise ValueError("unexpected chat response format")
+            tr = ResponseStream(self.model, self.namespaces)
+            for event in tr.events(chunks):
+                if self.stream:
+                    self._event(event)
+            self.usage = tr.response.get("usage") or {}
+            if not self.stream:
+                return self._json(200, tr.response)
+        elif not sse:
+            if not self.chat:
+                raise ValueError("expected SSE")
+            chat = responses_to_chat(obj, self.model)
+            self.usage = obj.get("usage") or {}
+            if not self.stream:
+                return self._json(200, chat)
+            self._single(chat)
+        else:
+            tr = ChatStreamTranslator(self.model)
+            if self.stream:
+                self._chunk(tr.start().encode())
+            for event in chunks:
+                if self.stream:
+                    for piece in tr.process_object(event):
+                        self._chunk(piece.encode())
+                if event.get("type") in ("response.completed", "response.incomplete"):
+                    self.usage = event["response"].get("usage") or {}
+                    if self.stream:
+                        break
+                    resp = event["response"]
+                    return self._json(
+                        200, responses_to_chat(resp, self.model) if self.chat else resp
+                    )
             else:
-                self._send_json(200, chat)
-            return
+                raise ValueError("missing terminal event")
+        self._end()
 
-        if not client_stream:
-            completed = self._collect_completed(r)
-            r.close()
-            if completed is None:
-                return self._error(502, "upstream stream ended without a response.completed event", "api_error")
-            return self._send_json(200, responses_to_chat(completed, model))
-
-        # streaming bridge
-        self._start_chunked_sse(200)
-        tr = ChatStreamTranslator(model)
-        try:
-            first = tr.start()
-            if first:
-                self._write_chunk(first.encode())
-            done = False
-            for event, data in iter_sse(r.iter_lines(decode_unicode=True)):
-                if not data:
-                    continue
-                for piece in tr.process(event, data):
-                    self._write_chunk(piece.encode())
-                    if "[DONE]" in piece:
-                        done = True
-            if not done:
-                self._write_chunk(b"data: [DONE]\n\n")
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        finally:
-            self._end_chunked()
-            r.close()
-
-    def _stream_single_completion(self, chat: dict) -> None:
-        self._start_chunked_sse(200)
-        tr = ChatStreamTranslator(chat.get("model") or "")
-        try:
-            first = tr.start()
-            if first:
-                self._write_chunk(first.encode())
-            msg = chat["choices"][0]["message"]
-            if msg.get("content"):
-                piece = tr._chunk({"content": msg["content"]})
-                self._write_chunk(piece.encode())
-            for i, tc in enumerate(msg.get("tool_calls") or []):
-                piece = tr._chunk({"tool_calls": [{
-                    "index": i, "id": tc["id"], "type": "function",
-                    "function": {"name": tc["function"]["name"], "arguments": tc["function"]["arguments"]},
-                }]})
-                self._write_chunk(piece.encode())
-            fin = tr._chunk({}, finish=chat["choices"][0]["finish_reason"],
-                            usage=chat.get("usage"))
-            self._write_chunk(fin.encode())
-            self._write_chunk(b"data: [DONE]\n\n")
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        finally:
-            self._end_chunked()
+    def _single(self, chat):
+        tr = ChatStreamTranslator(self.model)
+        self._chunk(tr.start().encode())
+        choice = (chat.get("choices") or [{}])[0] or {}
+        msg = choice.get("message") or {}
+        for i, tc in enumerate(msg.get("tool_calls") or []):
+            tc["index"] = i
+        self._chunk(tr._chunk(msg).encode())
+        usage = chat.get("usage") or {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        }
+        self._chunk(
+            tr._chunk({}, finish=choice.get("finish_reason") or "stop", usage=usage).encode()
+        )
+        self._chunk(b"data: [DONE]\n\n")
 
 
 class RouterHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, cfg: Config, host: Optional[str] = None, port: Optional[int] = None):
+    def __init__(self, cfg, host=None, port=None):
         self.cfg = cfg
-        super().__init__((host or cfg.host, cfg.port if port is None else port), Handler)
+        host = host or cfg.host
+        if host not in ("localhost", "127.0.0.1") and not cfg.token_env:
+            raise ConfigError(
+                "non-loopback binding requires server.token_env and X-Router-Key"
+            )
+        if cfg.token_env and not os.getenv(cfg.token_env):
+            raise ConfigError("missing router key environment variable")
+        self.slots = threading.BoundedSemaphore(cfg.max_connections)
+        super().__init__((host, cfg.port if port is None else port), Handler)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                )
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
 
 
-def make_server(cfg: Config, host: Optional[str] = None, port: Optional[int] = None) -> RouterHTTPServer:
+def make_server(cfg, host=None, port=None):
     return RouterHTTPServer(cfg, host, port)

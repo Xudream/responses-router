@@ -4,16 +4,18 @@ The router speaks Responses API to upstreams. Clients that only know
 ``/v1/chat/completions`` (most tools, OpenAI SDK `chat.completions`) are
 bridged here.
 """
+
 from __future__ import annotations
 
 import json
 import time
+import uuid
 from typing import Any, Dict, Iterable, List, Tuple
-
 
 # ---------------------------------------------------------------------------
 # chat.completions -> responses
 # ---------------------------------------------------------------------------
+
 
 def _text_of(content: Any) -> str:
     if content is None:
@@ -50,41 +52,72 @@ def chat_to_responses(body: Dict[str, Any]) -> Dict[str, Any]:
                 instructions.append(t)
             continue
         if role == "tool":
-            items.append({
-                "type": "function_call_output",
-                "call_id": msg.get("tool_call_id") or "",
-                "output": _text_of(msg.get("content")),
-            })
+            items.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": msg.get("tool_call_id") or "",
+                    "output": _text_of(msg.get("content")),
+                }
+            )
             continue
         if role == "assistant" and msg.get("tool_calls"):
             text = _text_of(msg.get("content"))
             if text:
-                items.append({"type": "message", "role": "assistant",
-                              "content": [{"type": "output_text", "text": text}]})
+                items.append(
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": text}],
+                    }
+                )
             for tc in msg["tool_calls"] or []:
                 fn = (tc or {}).get("function") or {}
-                items.append({
-                    "type": "function_call",
-                    "call_id": tc.get("id") or "",
-                    "name": fn.get("name") or "",
-                    "arguments": fn.get("arguments") or "{}",
-                })
+                items.append(
+                    {
+                        "type": "function_call",
+                        "call_id": tc.get("id") or "",
+                        "name": fn.get("name") or "",
+                        "arguments": fn.get("arguments") or "{}",
+                    }
+                )
             continue
         # user / assistant plain message
         content = msg.get("content")
         if isinstance(content, list):
             parts: List[Dict[str, Any]] = []
             for p in content:
-                if isinstance(p, dict) and p.get("type") in ("image_url", "input_image"):
+                if isinstance(p, dict) and p.get("type") in (
+                    "image_url",
+                    "input_image",
+                ):
                     url = p.get("image_url")
+                    detail = (
+                        url.get("detail") if isinstance(url, dict) else p.get("detail")
+                    )
                     if isinstance(url, dict):
                         url = url.get("url")
                     parts.append({"type": "input_image", "image_url": url})
+                    if detail:
+                        parts[-1]["detail"] = detail
                 else:
-                    parts.append({"type": "input_text", "text": _text_of(p if isinstance(p, dict) else p)})
+                    if isinstance(p, dict) and "text" not in p:
+                        raise ValueError("unsupported Chat content")
+                    parts.append(
+                        {
+                            "type": "output_text"
+                            if role == "assistant"
+                            else "input_text",
+                            "text": _text_of([p]),
+                        }
+                    )
             parts_out = parts
         else:
-            parts_out = [{"type": "input_text" if role == "user" else "output_text", "text": _text_of(content)}]
+            parts_out = [
+                {
+                    "type": "input_text" if role == "user" else "output_text",
+                    "text": _text_of(content),
+                }
+            ]
         items.append({"type": "message", "role": role, "content": parts_out})
 
     if instructions:
@@ -96,12 +129,16 @@ def chat_to_responses(body: Dict[str, Any]) -> Dict[str, Any]:
         for t in body["tools"]:
             if isinstance(t, dict) and t.get("type") == "function" and "function" in t:
                 fn = t["function"] or {}
-                tools.append({
-                    "type": "function",
-                    "name": fn.get("name") or "",
-                    "description": fn.get("description") or "",
-                    "parameters": fn.get("parameters") or {"type": "object", "properties": {}},
-                })
+                tools.append(
+                    {
+                        "type": "function",
+                        "name": fn.get("name") or "",
+                        "description": fn.get("description") or "",
+                        **({"strict": fn["strict"]} if "strict" in fn else {}),
+                        "parameters": fn.get("parameters")
+                        or {"type": "object", "properties": {}},
+                    }
+                )
             else:
                 tools.append(t)
         payload["tools"] = tools
@@ -109,7 +146,10 @@ def chat_to_responses(body: Dict[str, Any]) -> Dict[str, Any]:
     tc = body.get("tool_choice")
     if tc is not None:
         if isinstance(tc, dict) and tc.get("type") == "function" and "function" in tc:
-            payload["tool_choice"] = {"type": "function", "name": (tc["function"] or {}).get("name") or ""}
+            payload["tool_choice"] = {
+                "type": "function",
+                "name": (tc["function"] or {}).get("name") or "",
+            }
         else:
             payload["tool_choice"] = tc
 
@@ -117,9 +157,27 @@ def chat_to_responses(body: Dict[str, Any]) -> Dict[str, Any]:
         payload["max_output_tokens"] = body["max_tokens"]
     if body.get("max_completion_tokens") is not None:
         payload["max_output_tokens"] = body["max_completion_tokens"]
-    for k in ("temperature", "top_p", "parallel_tool_calls", "seed", "user", "metadata"):
+    for k in (
+        "temperature",
+        "top_p",
+        "parallel_tool_calls",
+        "seed",
+        "user",
+        "metadata",
+    ):
         if body.get(k) is not None:
             payload[k] = body[k]
+    if body.get("reasoning_effort"):
+        payload["reasoning"] = {"effort": body["reasoning_effort"]}
+    fmt = body.get("response_format")
+    if fmt:
+        payload["text"] = {
+            "format": (
+                {"type": "json_schema", **fmt["json_schema"]}
+                if fmt.get("type") == "json_schema"
+                else fmt
+            )
+        }
     payload["stream"] = bool(body.get("stream"))
     return payload
 
@@ -127,6 +185,7 @@ def chat_to_responses(body: Dict[str, Any]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # responses -> chat.completions
 # ---------------------------------------------------------------------------
+
 
 def responses_to_chat(resp: Dict[str, Any], model: str) -> Dict[str, Any]:
     """convert a completed Responses object into a chat.completion JSON."""
@@ -140,16 +199,23 @@ def responses_to_chat(resp: Dict[str, Any], model: str) -> Dict[str, Any]:
                 if isinstance(c, dict) and c.get("type") in ("output_text", "text"):
                     text_parts.append(c.get("text") or "")
         elif item.get("type") == "function_call":
-            tool_calls.append({
-                "id": item.get("call_id") or item.get("id") or "",
-                "type": "function",
-                "function": {"name": item.get("name") or "", "arguments": item.get("arguments") or ""},
-            })
+            tool_calls.append(
+                {
+                    "id": item.get("call_id") or item.get("id") or "",
+                    "type": "function",
+                    "function": {
+                        "name": item.get("name") or "",
+                        "arguments": item.get("arguments") or "",
+                    },
+                }
+            )
     finish = "tool_calls" if tool_calls else "stop"
     if resp.get("status") == "incomplete":
         reason = ((resp.get("incomplete_details") or {}).get("reason")) or ""
         if "max_output_tokens" in reason:
             finish = "length"
+        elif reason == "content_filter":
+            finish = "content_filter"
 
     usage = resp.get("usage") or {}
     out: Dict[str, Any] = {
@@ -157,15 +223,19 @@ def responses_to_chat(resp: Dict[str, Any], model: str) -> Dict[str, Any]:
         "object": "chat.completion",
         "created": int(resp.get("created_at") or time.time()),
         "model": model or resp.get("model") or "",
-        "choices": [{
-            "index": 0,
-            "message": {
-                "role": "assistant",
-                "content": "".join(text_parts) if text_parts else (None if tool_calls else ""),
-                **({"tool_calls": tool_calls} if tool_calls else {}),
-            },
-            "finish_reason": finish,
-        }],
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "".join(text_parts)
+                    if text_parts
+                    else (None if tool_calls else ""),
+                    **({"tool_calls": tool_calls} if tool_calls else {}),
+                },
+                "finish_reason": finish,
+            }
+        ],
         "usage": {
             "prompt_tokens": usage.get("input_tokens", 0) or 0,
             "completion_tokens": usage.get("output_tokens", 0) or 0,
@@ -179,21 +249,26 @@ def responses_to_chat(resp: Dict[str, Any], model: str) -> Dict[str, Any]:
 # SSE: Responses events -> chat.completion.chunk stream
 # ---------------------------------------------------------------------------
 
+
 def iter_sse(lines: Iterable[str]) -> Iterable[Tuple[str, str]]:
     """Yield (event_name, data_str) from SSE text lines."""
     event = ""
     data: List[str] = []
     for raw in lines:
-        line = raw.rstrip("\r\n") if isinstance(raw, str) else raw.decode("utf-8", "replace").rstrip("\r\n")
+        line = (
+            raw.rstrip("\r\n")
+            if isinstance(raw, str)
+            else raw.decode("utf-8", "replace").rstrip("\r\n")
+        )
         if line == "":
-            if data:
+            if data and "".join(data).strip():
                 yield event, "\n".join(data)
             event, data = "", []
         elif line.startswith("event:"):
             event = line[6:].strip()
         elif line.startswith("data:"):
             data.append(line[5:].lstrip())
-    if data:
+    if data and "".join(data).strip():
         yield event, "\n".join(data)
 
 
@@ -202,13 +277,19 @@ class ChatStreamTranslator:
 
     def __init__(self, model: str, chat_id: str = "chatcmpl-router"):
         self.model = model
-        self.id = chat_id
+        self.id = (
+            chat_id if chat_id != "chatcmpl-router" else "chatcmpl-" + uuid.uuid4().hex
+        )
         self.created = int(time.time())
         self._started = False
         self._tool_index = 0
+        self._has_text = False
+        self._arguments = set()
         self._output_to_tool: Dict[int, int] = {}
 
-    def _chunk(self, delta: Dict[str, Any], finish: Any = None, usage: Any = None) -> str:
+    def _chunk(
+        self, delta: Dict[str, Any], finish: Any = None, usage: Any = None
+    ) -> str:
         obj: Dict[str, Any] = {
             "id": self.id,
             "object": "chat.completion.chunk",
@@ -229,38 +310,123 @@ class ChatStreamTranslator:
     def process(self, event: str, data: str) -> List[str]:
         try:
             obj = json.loads(data)
-        except Exception:
-            return []
+        except ValueError:
+            raise ValueError("invalid SSE data") from None
+        return self.process_object(obj, event)
+
+    def process_object(self, obj, event=""):
         etype = obj.get("type") or event
         out: List[str] = []
         if etype == "response.output_text.delta":
+            self._has_text = True
             out.append(self._chunk({"content": obj.get("delta") or ""}))
         elif etype == "response.output_item.added":
             item = obj.get("item") or {}
             if item.get("type") == "function_call":
                 idx = self._tool_index
+                if item.get("arguments"):
+                    self._arguments.add(idx)
                 self._tool_index += 1
                 self._output_to_tool[int(obj.get("output_index", 0))] = idx
-                out.append(self._chunk({"tool_calls": [{
-                    "index": idx, "id": item.get("call_id") or item.get("id") or "",
-                    "type": "function",
-                    "function": {"name": item.get("name") or "", "arguments": ""},
-                }]}))
-        elif etype == "response.function_call_arguments.delta":
-            idx = self._output_to_tool.get(int(obj.get("output_index", 0)), 0)
-            out.append(self._chunk({"tool_calls": [{
-                "index": idx,
-                "function": {"arguments": obj.get("delta") or ""},
-            }]}))
-        elif etype == "response.completed":
-            resp = obj.get("response") or {}
+                out.append(
+                    self._chunk(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": idx,
+                                    "id": item.get("call_id") or item.get("id") or "",
+                                    "type": "function",
+                                    "function": {
+                                        "name": item.get("name") or "",
+                                        "arguments": item.get("arguments") or "",
+                                    },
+                                }
+                            ]
+                        }
+                    )
+                )
+        elif etype in (
+            "response.function_call_arguments.delta",
+            "response.function_call_arguments.done",
+        ):
+            idx = self._output_to_tool.get(int(obj.get("output_index", 0)))
+            if idx is None:
+                # 没先见过 output_item.added 的孤立参数事件：忽略，别打断整条流
+                return []
+            if etype.endswith(".done") and idx in self._arguments:
+                return []
+            args = obj.get("delta") or obj.get("arguments") or ""
+            if args:
+                self._arguments.add(idx)
+            out.append(
+                self._chunk(
+                    {
+                        "tool_calls": [
+                            {
+                                "index": idx,
+                                "function": {"arguments": args},
+                            }
+                        ]
+                    }
+                )
+            )
+        elif etype in ("response.completed", "response.incomplete"):
+            resp = obj["response"]
+            if not isinstance(resp, dict):
+                raise ValueError("invalid terminal response")
+            # Some servers emit only the final snapshot.
+            if not self._has_text:
+                content = responses_to_chat(resp, self.model)["choices"][0]["message"][
+                    "content"
+                ]
+                if content:
+                    out.append(self._chunk({"content": content}))
+            for i, item in enumerate(resp.get("output") or []):
+                if item.get("type") != "function_call":
+                    continue
+                if i not in self._output_to_tool:
+                    out.extend(
+                        self.process_object(
+                            dict(
+                                type="response.output_item.added",
+                                output_index=i,
+                                item=item,
+                            )
+                        )
+                    )
+                elif (
+                    item.get("arguments")
+                    and self._output_to_tool[i] not in self._arguments
+                ):
+                    out.extend(
+                        self.process_object(
+                            dict(
+                                type="response.function_call_arguments.done",
+                                output_index=i,
+                                arguments=item["arguments"],
+                            )
+                        )
+                    )
             has_tools = self._tool_index > 0
             finish = "tool_calls" if has_tools else "stop"
+            if etype == "response.incomplete":
+                finish = (
+                    "content_filter"
+                    if (resp.get("incomplete_details") or {}).get("reason")
+                    == "content_filter"
+                    else "length"
+                )
             usage = resp.get("usage") or {}
-            out.append(self._chunk({}, finish=finish, usage={
-                "prompt_tokens": usage.get("input_tokens", 0) or 0,
-                "completion_tokens": usage.get("output_tokens", 0) or 0,
-                "total_tokens": usage.get("total_tokens", 0) or 0,
-            }))
+            out.append(
+                self._chunk(
+                    {},
+                    finish=finish,
+                    usage={
+                        "prompt_tokens": usage.get("input_tokens", 0) or 0,
+                        "completion_tokens": usage.get("output_tokens", 0) or 0,
+                        "total_tokens": usage.get("total_tokens", 0) or 0,
+                    },
+                )
+            )
             out.append("data: [DONE]\n\n")
         return out

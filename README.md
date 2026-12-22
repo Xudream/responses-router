@@ -20,8 +20,8 @@ It also works for any other client that speaks the OpenAI Responses or Chat Comp
 
 ## Features
 
-- `POST /v1/responses` — pass-through to the matching upstream
-- `POST /v1/chat/completions` — **bridged** to Responses upstreams (streaming and non-streaming, tools/tool_calls supported)
+- `POST /v1/responses` — native Responses or Chat Completions upstreams
+- `POST /v1/chat/completions` — native Chat or bridged Responses, with streaming and function calls
 - `GET /v1/models` — models declared in your routes
 - `GET /health`
 - Routing by glob patterns on the model name (`deepseek-*`, `gpt-*`, `o[1-9]*`, …)
@@ -42,7 +42,7 @@ pipx install .
 # or: pip install .
 ```
 
-Requires Python >= 3.9 and `requests` (installed automatically). On Python < 3.11 add `tomli` (`pip install "responses-router[toml]"`), otherwise the stdlib `tomllib` is used.
+Requires Python >= 3.9. Dependencies install automatically.
 
 ## Quick start
 
@@ -67,13 +67,6 @@ auth = "bearer"
 api_key_env = "DEEPSEEK_API_KEY"
 models = ["deepseek-flash", "deepseek-v4-pro"]
 
-[[routes]]
-name = "chatgpt"
-match = ["gpt-*", "codex-*", "o[1-9]*"]
-url = "https://chatgpt.com/backend-api/codex/responses"
-preset = "chatgpt"
-auth = "passthrough"
-
 # any OpenAI-compatible Responses endpoint
 # [[routes]]
 # name = "openai"
@@ -82,6 +75,13 @@ auth = "passthrough"
 # auth = "bearer"
 # api_key_env = "OPENAI_API_KEY"
 # proxy = "system"
+
+[[routes]]
+name = "chatgpt"
+match = ["gpt-*", "codex-*", "o[1-9]*"]
+url = "https://chatgpt.com/backend-api/codex/responses"
+preset = "chatgpt"
+auth = "passthrough"
 ```
 
 ### Use with Codex
@@ -114,10 +114,45 @@ client = OpenAI(base_url="http://127.0.0.1:8799/v1", api_key="unused")
 # Responses API
 r = client.responses.create(model="deepseek-flash", input="hello")
 # Chat Completions (bridged)
-r = client.chat.completions.create(model="gpt-6.1-sol", messages=[{"role": "user", "content": "hello"}])
+r = client.chat.completions.create(model="deepseek-flash", messages=[{"role": "user", "content": "hello"}])
 ```
 
-(For the ChatGPT subscription route, the client must supply a ChatGPT `Authorization` header — e.g. Codex does this with `requires_openai_auth`; or the router falls back to `~/.codex/auth.json` tokens.)
+The ChatGPT route forwards any incoming Authorization header, including SDK placeholder keys. Local Codex login fallback only applies when the header is absent.
+
+## Chat Completions upstreams
+
+Append this route and replace the endpoint and `local-v1` with the upstream model ID. Keep Codex on `wire_api = "responses"` and select `fast`.
+
+```toml
+[[routes]]
+name = "local"
+match = ["local-*"]
+protocol = "chat_completions"
+url = "http://127.0.0.1:8000/v1/chat/completions"
+auth = "none"
+aliases = { fast = "local-v1" }
+read_timeout = 900
+attempts = 1
+```
+
+Matching protocols pass through. The bridge supports text, image URLs, parallel function calls and streamed arguments. Chat upstreams require full history and cannot resolve `previous_response_id`, `conversation` or encrypted reasoning. Namespaced functions use `namespace__name`. With automatic tool selection and compatible functions available, the bridge omits unsupported tools such as hosted web search. Forced unsupported tools return 400. Check that the selected provider may receive the conversation history.
+
+### Migration and diagnostics
+
+- Config precedence is `--config`, `RESPONSES_ROUTER_CONFIG`, then the user config. Missing explicit paths fail. Use `serve -c ./responses-router.toml` for project configs.
+- Generic routes default to `auth = "none"`. Set `passthrough` explicitly to forward credentials. The ChatGPT preset still defaults to passthrough. Omitting `proxy` selects a direct connection.
+- First match wins, including aliases. Aliases appear in the model list. Place specific patterns first. Validation warns about common shadowing cases but cannot detect every glob overlap.
+- Prefer loopback. Other binds require `[server]` option `token_env` naming an environment variable. When configured, every endpoint requires the `X-Router-Key` header. Use TLS for external access. Defaults are `max_body_bytes = 33554432` and `max_connections = 64`.
+- Per route, `read_timeout` is the upstream idle timeout in seconds. Set `attempts` to 1–3. Only HTTP 429 and 503 are retried before output. A Retry-After date or delay over 10 seconds is relayed immediately. No automatic provider switching.
+- Responses routes support `reasoning` policies `auto` (default ChatGPT heuristic), `drop` (remove all historical reasoning items), and `keep`.
+- Reload routes with `kill -HUP <PID>` on Unix. Invalid config leaves active routes unchanged. Restart to change host, port, connection limit or token variable name. These commands only inspect local configuration.
+
+```bash
+responses-router validate
+responses-router doctor
+responses-router models
+responses-router explain fast
+```
 
 ## Config reference
 
@@ -134,7 +169,7 @@ r = client.chat.completions.create(model="gpt-6.1-sol", messages=[{"role": "user
 |---|---|
 | `name` | route name for logs |
 | `match` | list of glob patterns matched against the model name (case-insensitive, first matching route wins) |
-| `url` | full upstream URL (the router does not append paths; give the exact `/responses` endpoint) |
+| `url` | full upstream URL (the router does not append paths; include `/responses` or `/chat/completions`) |
 | `preset` | `generic` (default) or `chatgpt` (store=false + reasoning cleanup + header forwarding) |
 | `auth` | `passthrough` (forward client `Authorization`, for `chatgpt` preset falls back to `~/.codex/auth.json`), `bearer` (use `api_key` / `api_key_env`), `none` |
 | `api_key_env` | env var name holding the key (recommended over `api_key`) |
@@ -148,13 +183,11 @@ r = client.chat.completions.create(model="gpt-6.1-sol", messages=[{"role": "user
 - **ChatGPT backend is not officially documented.** The router targets the same endpoint Codex uses (`https://chatgpt.com/backend-api/codex/responses`) and works with a ChatGPT subscription login. Endpoints and validation rules may change with OpenAI releases; follow Codex updates.
 - **Foreign reasoning items** — when a thread's history was produced by another provider (DeepSeek etc.) and you continue it on ChatGPT, the backend returns `Invalid 'input[N].content': array too long... max length 0` or `invalid_encrypted_content`. The `chatgpt` preset drops such reasoning items automatically (keeps only items with empty `content` and long `encrypted_content`).
 - **`store: false` is required** by the ChatGPT Codex backend; `input` must be a list of items.
-- Requests are forwarded verbatim for generic routes; only `chatgpt` routes get the transformations above.
-- The router is a local single-user tool: it has no authentication. Keep it bound to `127.0.0.1`.
 
 ## Development
 
 ```bash
-PYTHONPATH=src python -m unittest discover -s tests -v    # 14 tests, stdlib unittest
+PYTHONPATH=src python -m unittest discover -s tests -v
 # or: pytest
 ```
 
@@ -165,6 +198,8 @@ src/responses_router/
   config.py      TOML config loading & validation
   transforms.py  route matching, auth headers, chatgpt preset
   translate.py   chat.completions <-> Responses translation & SSE translator
+  bridge.py      Responses clients on Chat upstreams
+  transport.py   connection reuse and retry policy
   server.py      ThreadingHTTPServer handler
   cli.py         `responses-router serve|init`
 ```

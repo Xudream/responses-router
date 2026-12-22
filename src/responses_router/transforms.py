@@ -1,4 +1,5 @@
 """Route matching, auth headers and per-preset request transforms."""
+
 from __future__ import annotations
 
 import fnmatch
@@ -13,6 +14,8 @@ def match_route(routes: List[Route], model: str) -> Optional[Route]:
     """Return the first route whose glob patterns match ``model``."""
     m = (model or "").lower()
     for route in routes:
+        if m in route.aliases:
+            return route
         for pat in route.patterns():
             if fnmatch.fnmatchcase(m, pat.lower()):
                 return route
@@ -21,7 +24,9 @@ def match_route(routes: List[Route], model: str) -> Optional[Route]:
 
 def _codex_tokens(codex_home: str) -> Tuple[Optional[str], Optional[str]]:
     try:
-        with open(os.path.join(os.path.expanduser(codex_home), "auth.json"), encoding="utf-8") as f:
+        with open(
+            os.path.join(os.path.expanduser(codex_home), "auth.json"), encoding="utf-8"
+        ) as f:
             data = json.load(f)
         tokens = data.get("tokens") or {}
         return tokens.get("access_token"), tokens.get("account_id")
@@ -34,11 +39,7 @@ def _proxy_for(route: Route) -> Optional[Dict[str, str]]:
         return None
     val = route.proxy.strip()
     if val.lower() in ("system", "env", "default"):
-        proxy = (os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
-                 or os.environ.get("ALL_PROXY") or os.environ.get("all_proxy"))
-        if not proxy and os.name == "posix":
-            proxy = None  # requests already honors env when proxies is None
-        return {"http": proxy, "https": proxy} if proxy else None
+        return None
     return {"http": val, "https": val}
 
 
@@ -66,8 +67,9 @@ def _strip_foreign_reasoning(payload: dict) -> None:
     payload["input"] = kept
 
 
-def prepare_request(route: Route, payload: dict, incoming: Dict[str, str],
-                    cfg: Config) -> Tuple[bytes, Dict[str, str], Optional[Dict[str, str]]]:
+def prepare_request(
+    route: Route, payload: dict, incoming: Dict[str, str], cfg: Config
+) -> Tuple[bytes, Dict[str, str], Optional[Dict[str, str]]]:
     """Apply auth + preset transforms.
 
     Returns (body_bytes, upstream_headers, proxies). Raises ValueError with a
@@ -76,14 +78,30 @@ def prepare_request(route: Route, payload: dict, incoming: Dict[str, str],
     hdrs_l = {k.lower(): v for k, v in (incoming or {}).items()}
     headers: Dict[str, str] = {
         "Content-Type": "application/json",
-        "Accept": "text/event-stream",
+        "Accept": "text/event-stream" if payload.get("stream") else "application/json",
     }
     for k, v in route.headers.items():
         headers[k] = v
 
+    if "model" in payload:
+        payload["model"] = route.target(payload["model"])
+    if route.reasoning == "drop" and isinstance(payload.get("input"), list):
+        payload["input"] = [
+            x
+            for x in payload["input"]
+            if not isinstance(x, dict) or x.get("type") != "reasoning"
+        ]
     if route.preset == "chatgpt":
         payload["store"] = False
-        _strip_foreign_reasoning(payload)
+        if isinstance(payload.get("input"), str):
+            payload["input"] = [
+                {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": payload["input"]}],
+                }
+            ]
+        if route.reasoning == "auto":
+            _strip_foreign_reasoning(payload)
         headers["originator"] = hdrs_l.get("originator") or "codex_cli_rs"
         for h in ("session-id", "thread-id", "x-client-request-id"):
             if hdrs_l.get(h):
@@ -92,29 +110,35 @@ def prepare_request(route: Route, payload: dict, incoming: Dict[str, str],
     if route.auth == "none":
         pass
     elif route.auth == "bearer":
-        key = route.api_key or (os.environ.get(route.api_key_env) if route.api_key_env else None)
+        key = route.api_key or (
+            os.environ.get(route.api_key_env) if route.api_key_env else None
+        )
         if not key:
-            raise ValueError("route %s: missing API key (set %s or api_key)" % (
-                route.name, route.api_key_env or "api_key_env"))
+            raise ValueError(
+                "route %s: missing API key (set %s or api_key)"
+                % (route.name, route.api_key_env or "api_key_env")
+            )
         headers["Authorization"] = "Bearer " + key
     else:  # passthrough
         auth = hdrs_l.get("authorization") or ""
-        if not auth and route.preset == "chatgpt":
-            tok, _acct = _codex_tokens(cfg.resolve_codex_home())
-            if tok:
+        acct = hdrs_l.get("chatgpt-account-id")
+        if route.preset == "chatgpt":
+            tok, codex_acct = _codex_tokens(cfg.resolve_codex_home())
+            if not auth and tok:
                 auth = "Bearer " + tok
+            if not acct:
+                acct = codex_acct
         if auth:
             headers["Authorization"] = auth
         elif route.preset == "chatgpt":
             raise ValueError(
                 "route %s: no ChatGPT authorization. Set requires_openai_auth=true "
-                "on the Codex provider or sign in with `codex login`." % route.name)
-        if route.preset == "chatgpt":
-            acct = hdrs_l.get("chatgpt-account-id")
-            if not acct:
-                _tok, acct = _codex_tokens(cfg.resolve_codex_home())
-            if acct:
-                headers["chatgpt-account-id"] = acct
+                "on the Codex provider or sign in with `codex login`." % route.name
+            )
+        if route.preset == "chatgpt" and acct:
+            headers["chatgpt-account-id"] = acct
 
-    body = json.dumps(payload).encode("utf-8")
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
+        "utf-8"
+    )
     return body, headers, _proxy_for(route)

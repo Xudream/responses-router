@@ -233,5 +233,67 @@ class TestEndToEnd(unittest.TestCase):
         self.assertEqual(r.status_code, 400)
 
 
+class TestReviewFixes(unittest.TestCase):
+    def test_chatgpt_account_id_fallback_with_incoming_auth(self):
+        from unittest.mock import patch
+
+        cfg = Config(routes=[])
+        route = Route(name="chatgpt", match=["gpt-*"], url="http://x", preset="chatgpt")
+        with patch(
+            "responses_router.transforms._codex_tokens",
+            return_value=("tok-from-file", "acct-from-file"),
+        ):
+            _b, headers, _px = prepare_request(
+                route, {"model": "gpt-x", "input": []},
+                {"authorization": "Bearer client-token"}, cfg,
+            )
+            self.assertEqual(headers["Authorization"], "Bearer client-token")
+            self.assertEqual(headers["chatgpt-account-id"], "acct-from-file")
+            _b, headers2, _px = prepare_request(
+                route, {"model": "gpt-x", "input": []}, {}, cfg
+            )
+            self.assertEqual(headers2["Authorization"], "Bearer tok-from-file")
+            self.assertEqual(headers2["chatgpt-account-id"], "acct-from-file")
+
+    def test_orphan_tool_arguments_delta_is_ignored(self):
+        tr = ChatStreamTranslator("m")
+        tr.start()
+        self.assertEqual(
+            tr.process_object(
+                {"type": "response.function_call_arguments.delta",
+                 "output_index": 5, "delta": "{"}
+            ),
+            [],
+        )
+        out = tr.process_object(
+            {"type": "response.completed", "response": {"output": [], "usage": {}}}
+        )
+        self.assertTrue(any("data: [DONE]" in x for x in out))
+
+    def test_iter_sse_skips_empty_data(self):
+        lines = ["event: x", "data: ", "", 'data: {"a": 1}', ""]
+        self.assertEqual(list(iter_sse(lines)), [("", '{"a": 1}')])
+
+    def test_single_without_usage(self):
+        from responses_router.server import Handler
+
+        captured = []
+
+        class Dummy:
+            model = "m"
+
+            def _chunk(self, d):
+                captured.append(d)
+
+        Handler._single(
+            Dummy(),
+            {"choices": [{"message": {"role": "assistant", "content": "hi"},
+                          "finish_reason": "stop"}]},
+        )
+        text = b"".join(captured).decode()
+        self.assertIn("hi", text)
+        self.assertIn("[DONE]", text)
+
+
 if __name__ == "__main__":
     unittest.main()
