@@ -28,7 +28,7 @@ It also works for any other client that speaks the OpenAI Responses or Chat Comp
 - Three auth modes: `passthrough` (forward the client's `Authorization` header), `bearer` (`api_key` / `api_key_env`), `none`
 - Per-route HTTP proxy setting
 - Built-in presets:
-  - `chatgpt` — ChatGPT-subscription quirks handled: forces `store:false`, drops reasoning items that backend did not generate (they cause HTTP 400 when the history came from another provider), forwards `originator` / `session-id` / `thread-id`
+  - `chatgpt` — ChatGPT-subscription quirks handled: forces `store:false`, drops reasoning items that backend did not generate (they cause HTTP 400 when the history came from another provider), forwards client `originator` and Codex identification headers (`User-Agent`, `OpenAI-Beta`, `version`, `session-id`/`session_id`, `thread-id`, `x-client-request-id`, `x-openai-subagent`, `x-responsesapi-include-timing-metrics`) when present
   - `generic` — everything else
 - Streaming SSE relay with chunked transfer; unbuffered first-byte delivery
 - Cancellation, timeouts and retries — client disconnect or an expired `total_timeout` aborts the upstream request promptly; HTTP 429/503 retries before output

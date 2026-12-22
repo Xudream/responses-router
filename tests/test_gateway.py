@@ -372,6 +372,36 @@ class Gateway(unittest.TestCase):
             self.assertTrue(payload["stream"])
             self.assertFalse(payload["store"])
 
+    def test_chatgpt_forwards_client_headers(self):
+        headers = {
+            "User-Agent": "codex_cli_rs/1.2.3 (Mac OS 26.6.1; arm64)",
+            "OpenAI-Beta": "responses=experimental",
+            "version": "1.2.3",
+            "session_id": "sess-abc",
+            "x-client-request-id": "req-1",
+            "x-openai-subagent": "1",
+            "x-responsesapi-include-timing-metrics": "true",
+            "Authorization": "Bearer dummy",
+        }
+        with patch.object(self.cfg.routes[0], "preset", "chatgpt"):
+            self.up.reply = (
+                200,
+                [dict(type="response.completed", response=dict(output=[]))],
+            )
+            r = self.client.post(
+                self.base + "/v1/responses",
+                json=dict(model="gpt-x", input="hi", stream=True),
+                headers=headers,
+                timeout=3,
+            )
+            self.assertEqual(r.status_code, 200)
+            got = self.up.received[-1][2]
+            for key, value in headers.items():
+                if key == "Authorization":
+                    continue
+                self.assertEqual(got.get(key), value, key)
+            self.assertEqual(got.get("originator"), "codex_cli_rs")
+
     def test_limits_and_key(self):
         with patch.object(self.cfg, "max_body_bytes", 2):
             self.assertEqual(self.post("responses", input="hi").status_code, 413)

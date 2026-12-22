@@ -28,7 +28,7 @@ Codex ──► http://127.0.0.1:8799 ──┬─ deepseek-*  ──► https:/
 - 三种鉴权：`passthrough`（转发客户端的 `Authorization` 头）、`bearer`（`api_key` / `api_key_env`）、`none`
 - 每个路由可单独设置 HTTP 代理
 - 内置 preset：
-  - `chatgpt` — 处理 ChatGPT 订阅后端的坑：强制 `store:false`、丢弃非它生成的 reasoning 项（历史来自别的厂商时会被后端 400）、透传 `originator` / `session-id` / `thread-id`
+  - `chatgpt` — 处理 ChatGPT 订阅后端的坑：强制 `store:false`、丢弃非它生成的 reasoning 项（历史来自别的厂商时会被后端 400）、透传客户端的 `originator` 以及 Codex 识别头（`User-Agent`、`OpenAI-Beta`、`version`、`session-id`/`session_id`、`thread-id`、`x-client-request-id`、`x-openai-subagent`、`x-responsesapi-include-timing-metrics`，存在才透传）
   - `generic` — 其余原样透传
 - SSE 流式 chunked 转发，首包即时输出不缓冲
 - 取消、超时与重试 — 客户端断开或 `total_timeout` 到期会尽快中止上游请求；输出前对 HTTP 429/503 重试

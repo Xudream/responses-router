@@ -116,9 +116,21 @@ def prepare_request(
         if route.reasoning == "auto":
             _strip_foreign_reasoning(payload)
         headers["originator"] = hdrs_l.get("originator") or "codex_cli_rs"
-        for h in ("session-id", "thread-id", "x-client-request-id"):
+        # 透传 Codex 客户端的识别/会话头（保持客户端原始头名大小写），避免上游只看到 python-requests 指纹
+        orig_names = {k.lower(): k for k in (incoming or {})}
+        for h in (
+            "user-agent",
+            "openai-beta",
+            "version",
+            "session-id",
+            "session_id",
+            "thread-id",
+            "x-client-request-id",
+            "x-openai-subagent",
+            "x-responsesapi-include-timing-metrics",
+        ):
             if hdrs_l.get(h):
-                headers[h] = hdrs_l[h]
+                headers[orig_names.get(h, h)] = hdrs_l[h]
 
     if route.auth == "none":
         pass
