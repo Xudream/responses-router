@@ -204,18 +204,22 @@ class ResponseStream:
                         )
                     ),
                 )
-            for choice in chunk.get("choices", []):
+            for choice in chunk.get("choices") or []:
                 if choice.get("index", 0) != 0:
                     continue
-                if self.finish:
-                    raise ValueError("data after finish")
                 delta = choice.get("delta") or choice.get("message") or {}
+                if self.finish:
+                    # 有些服务端在 finish 后会重复发空 delta 的 chunk：忽略；有内容才算异常
+                    if not delta:
+                        continue
+                    raise ValueError("data after finish")
                 text = delta.get("content") or delta.get("refusal")
                 if text:
                     yield from self.text_delta(text)
                 for n, tc in enumerate(delta.get("tool_calls") or []):
                     yield from self.tool_delta(tc.get("index", n), tc)
-                self.finish = choice.get("finish_reason")
+                finish = choice.get("finish_reason")
+                self.finish = "tool_calls" if finish == "function_call" else finish
         if self.finish not in ("stop", "length", "tool_calls", "content_filter"):
             raise ValueError("missing or unsupported Chat finish reason")
         incomplete = self.finish in ("length", "content_filter")

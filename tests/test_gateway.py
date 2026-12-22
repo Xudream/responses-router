@@ -377,6 +377,42 @@ class Gateway(unittest.TestCase):
         self.assertEqual(first["function"]["arguments"], item["arguments"])
         self.assertEqual(first["id"], item["call_id"])
 
+    def test_early_error_logged(self):
+        with self.assertLogs("responses_router", level="INFO") as cm:
+            r = self.post("responses", "no-such-model", input="hi")
+        self.assertEqual(r.status_code, 400)
+        self.assertTrue(
+            any("status=400" in line and "outcome=error" in line for line in cm.output),
+            cm.output,
+        )
+
+    def test_passthrough_usage_logged(self):
+        self.up.reply = (
+            200,
+            [{"type": "response.completed", "response": {
+                "output": [], "usage": {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7}}}],
+        )
+        with self.assertLogs("responses_router", level="INFO") as cm:
+            r = self.post("responses", input="hi", stream=True)
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(
+            any("input_tokens=5" in line and "output_tokens=2" in line for line in cm.output),
+            cm.output,
+        )
+
+    def test_router_key_bearer(self):
+        with (
+            patch.dict(os.environ, TEST_ROUTER_TOKEN="mock2"),
+            patch.object(self.cfg, "token_env", "TEST_ROUTER_TOKEN"),
+        ):
+            r = self.client.post(
+                self.base + "/responses",
+                json=dict(model="gpt-x", input="hi"),
+                headers={"Authorization": "Bearer mock2"},
+                timeout=3,
+            )
+            self.assertEqual(r.status_code, 200)
+
     def test_shadow_warning(self):
         cfg = parse_config(
             {

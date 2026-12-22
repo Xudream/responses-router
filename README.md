@@ -142,7 +142,7 @@ Matching protocols pass through. The bridge supports text, image URLs, parallel 
 - Config precedence is `--config`, `RESPONSES_ROUTER_CONFIG`, then the user config. Missing explicit paths fail. Use `serve -c ./responses-router.toml` for project configs.
 - Generic routes default to `auth = "none"`. Set `passthrough` explicitly to forward credentials. The ChatGPT preset still defaults to passthrough. Omitting `proxy` selects a direct connection.
 - First match wins, including aliases. Aliases appear in the model list. Place specific patterns first. Validation warns about common shadowing cases but cannot detect every glob overlap.
-- Prefer loopback. Other binds require `[server]` option `token_env` naming an environment variable. When configured, every endpoint requires the `X-Router-Key` header. Use TLS for external access. Defaults are `max_body_bytes = 33554432` and `max_connections = 64`.
+- Prefer loopback. Other binds require `[server]` option `token_env` naming an environment variable. When configured, every endpoint requires the router key in the `X-Router-Key` header or `Authorization: Bearer <key>`. Use TLS for external access. Defaults are `max_body_bytes = 33554432` and `max_connections = 64`.
 - Per route, `read_timeout` is the upstream idle timeout in seconds. Set `attempts` to 1–3. Only HTTP 429 and 503 are retried before output. A Retry-After date or delay over 10 seconds is relayed immediately. No automatic provider switching.
 - Responses routes support `reasoning` policies `auto` (default ChatGPT heuristic), `drop` (remove all historical reasoning items), and `keep`.
 - Reload routes with `kill -HUP <PID>` on Unix. Invalid config leaves active routes unchanged. Restart to change host, port, connection limit or token variable name. These commands only inspect local configuration.
@@ -183,6 +183,7 @@ responses-router explain fast
 - **ChatGPT backend is not officially documented.** The router targets the same endpoint Codex uses (`https://chatgpt.com/backend-api/codex/responses`) and works with a ChatGPT subscription login. Endpoints and validation rules may change with OpenAI releases; follow Codex updates.
 - **Foreign reasoning items** — when a thread's history was produced by another provider (DeepSeek etc.) and you continue it on ChatGPT, the backend returns `Invalid 'input[N].content': array too long... max length 0` or `invalid_encrypted_content`. The `chatgpt` preset drops such reasoning items automatically (keeps only items with empty `content` and long `encrypted_content`).
 - **`store: false` is required** by the ChatGPT Codex backend; `input` must be a list of items.
+- **Chat Completions → Responses parameter mapping** — forwarded: `temperature`, `top_p`, `max_tokens`/`max_completion_tokens` → `max_output_tokens`, `tools`, `tool_choice`, `parallel_tool_calls`, `presence_penalty`, `frequency_penalty`, `top_logprobs`, `seed`, `user`, `metadata`, `store`, `truncation`, `service_tier`, `reasoning_effort`, `response_format` → `text.format`. Chat-only fields with no Responses equivalent (`stop`, `logit_bias`, `logprobs`) are ignored on Responses upstreams.
 
 ## Development
 

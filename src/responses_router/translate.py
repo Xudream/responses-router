@@ -161,9 +161,17 @@ def chat_to_responses(body: Dict[str, Any]) -> Dict[str, Any]:
         "temperature",
         "top_p",
         "parallel_tool_calls",
+        "presence_penalty",
+        "frequency_penalty",
+        "top_logprobs",
         "seed",
         "user",
         "metadata",
+        "store",
+        "truncation",
+        "service_tier",
+        "safety_identifier",
+        "prompt_cache_key",
     ):
         if body.get(k) is not None:
             payload[k] = body[k]

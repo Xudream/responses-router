@@ -295,5 +295,34 @@ class TestReviewFixes(unittest.TestCase):
         self.assertIn("[DONE]", text)
 
 
+    def test_chat_to_responses_forwards_more_params(self):
+        out = chat_to_responses({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}],
+            "presence_penalty": 0.5, "frequency_penalty": -0.2,
+            "top_logprobs": 3, "store": False, "service_tier": "auto",
+        })
+        self.assertEqual(out["presence_penalty"], 0.5)
+        self.assertEqual(out["frequency_penalty"], -0.2)
+        self.assertEqual(out["top_logprobs"], 3)
+        self.assertIs(out["store"], False)
+        self.assertEqual(out["service_tier"], "auto")
+
+    def test_bridge_stream_tolerates_duplicate_finish_and_null_choices(self):
+        from responses_router.bridge import ResponseStream
+
+        chunks = [
+            {"choices": None},
+            {"choices": [{"index": 0, "delta": {"tool_calls": [
+                {"index": 0, "id": "c1", "function": {"name": "f", "arguments": "{}"}}]},
+                "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "function_call"}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "function_call"}]},
+            {"choices": []},
+        ]
+        events = list(ResponseStream("m", {}).events(chunks))
+        self.assertEqual(events[-1]["type"], "response.completed")
+        self.assertEqual(events[-1]["response"]["output"][0]["type"], "function_call")
+
+
 if __name__ == "__main__":
     unittest.main()

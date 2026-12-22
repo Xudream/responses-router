@@ -87,6 +87,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, encode(obj), "application/json")
 
     def _send(self, code, data, ctype, headers=None):
+        self.status = code
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
@@ -107,6 +108,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header(name, headers[name])
 
     def _error(self, code, msg):
+        self.status = code
+        self.outcome = "error"
         kind = (
             "api_error"
             if code >= 500
@@ -119,9 +122,14 @@ class Handler(BaseHTTPRequestHandler):
     def _authorize(self):
         self.cfg = self.server.cfg
         if self.cfg.token_env:
-            token = os.getenv(self.cfg.token_env)
+            token = os.getenv(self.cfg.token_env) or ""
+            supplied = self.headers.get("X-Router-Key") or ""
+            if not supplied:
+                auth = self.headers.get("Authorization") or ""
+                if auth.lower().startswith("bearer "):
+                    supplied = auth[7:].strip()
             if not token or not hmac.compare_digest(
-                token.encode(), self.headers.get("X-Router-Key", "").encode()
+                token.encode(), supplied.encode()
             ):
                 self.close_connection = True
                 self._error(401, "invalid router key")
@@ -176,6 +184,30 @@ class Handler(BaseHTTPRequestHandler):
         self.first = None
         self.usage = {}
         self.outcome = "ok"
+        self.model = None
+        self.route_name = "-"
+        try:
+            self._post()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            self.close_connection = True
+            self.outcome = "disconnected"
+        finally:
+            if not isinstance(self.usage, dict):
+                self.usage = {}
+            duration = time.monotonic() - self.started
+            log.info(
+                "model=%r route=%s status=%s outcome=%s first_chunk_ms=%s duration_ms=%d input_tokens=%s output_tokens=%s",
+                self.model,
+                self.route_name,
+                self.status,
+                self.outcome,
+                self.first,
+                int(duration * 1000),
+                self.usage.get("input_tokens"),
+                self.usage.get("output_tokens"),
+            )
+
+    def _post(self):
         path = self.path.split("?", 1)[0].rstrip("/")
         try:
             body = self._read()
@@ -200,6 +232,7 @@ class Handler(BaseHTTPRequestHandler):
         route = match_route(self.cfg.routes, self.model)
         if not route:
             return self._error(400, "no route for model")
+        self.route_name = route.name
         self.namespaces = {}
         self.up_chat = route.protocol == "chat_completions"
         try:
@@ -247,24 +280,6 @@ class Handler(BaseHTTPRequestHandler):
                     "message": "upstream unavailable, invalid or truncated response",
                     "type": "api_error",
                 }
-            )
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
-            self.close_connection = True
-            self.outcome = "disconnected"
-        finally:
-            if not isinstance(self.usage, dict):
-                self.usage = {}
-            duration = time.monotonic() - self.started
-            log.info(
-                "model=%r route=%s status=%s outcome=%s first_chunk_ms=%s duration_ms=%d input_tokens=%s output_tokens=%s",
-                self.model,
-                route.name,
-                getattr(self, "status", None),
-                self.outcome,
-                self.first,
-                int(duration * 1000),
-                self.usage.get("input_tokens"),
-                self.usage.get("output_tokens"),
             )
 
     def _failure(self, error):
@@ -317,6 +332,42 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.flush()
         self.streaming = False
 
+    def _set_usage(self, usage):
+        if not isinstance(usage, dict):
+            return
+        if "input_tokens" in usage or "output_tokens" in usage:
+            self.usage = usage
+        elif "prompt_tokens" in usage or "completion_tokens" in usage:
+            self.usage = {
+                "input_tokens": usage.get("prompt_tokens", 0) or 0,
+                "output_tokens": usage.get("completion_tokens", 0) or 0,
+                "total_tokens": usage.get("total_tokens", 0) or 0,
+            }
+
+    def _scan_usage_line(self, line):
+        s = line.strip()
+        if not s.startswith(b"data:") or b"usage" not in s:
+            return
+        try:
+            obj = json.loads(s[5:].strip())
+        except Exception:
+            return
+        if not isinstance(obj, dict):
+            return
+        usage = obj.get("usage")
+        if not isinstance(usage, dict):
+            resp = obj.get("response")
+            usage = resp.get("usage") if isinstance(resp, dict) else None
+        self._set_usage(usage)
+
+    def _scan_json_usage(self, data):
+        try:
+            obj = json.loads(data)
+        except Exception:
+            return
+        if isinstance(obj, dict):
+            self._set_usage(obj.get("usage"))
+
     def _forward(self, r):
         ctype = r.headers.get("Content-Type", "application/json")
         if r.status_code >= 400:
@@ -327,10 +378,21 @@ class Handler(BaseHTTPRequestHandler):
         sse = "text/event-stream" in ctype.lower()
         if self.chat == self.up_chat and sse == self.stream:
             if not sse:
+                self._scan_json_usage(r.content)
                 return self._send(r.status_code, r.content, ctype, r.headers)
             self._start(r.headers)
+            buf = b""
             for chunk in r.iter_content(chunk_size=None):
+                if not chunk:
+                    continue
                 self._chunk(chunk)
+                buf += chunk
+                if b"\n" in buf:
+                    *lines, buf = buf.split(b"\n")
+                    for line in lines:
+                        self._scan_usage_line(line)
+            if buf:
+                self._scan_usage_line(buf)
             return self._end()
         if self.stream:
             self._start(r.headers)
