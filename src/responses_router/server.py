@@ -21,7 +21,7 @@ from .translate import (
     iter_sse,
     responses_to_chat,
 )
-from .transport import new_session, upstream
+from .transport import iter_chunks, iter_lines, new_session, upstream
 
 log = logging.getLogger("responses_router")
 
@@ -37,7 +37,7 @@ class UpstreamError(Exception):
 
 def decoded(r, chat):
     # SSE is always UTF-8, including text/event-stream without a charset.
-    for event, data in iter_sse(r.iter_lines(decode_unicode=False)):
+    for event, data in iter_sse(iter_lines(r)):
         if data == "[DONE]":
             break
         obj = json.loads(data)
@@ -121,19 +121,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def _authorize(self):
         self.cfg = self.server.cfg
+        self._strip_auth = False
         if self.cfg.token_env:
             token = os.getenv(self.cfg.token_env) or ""
             supplied = self.headers.get("X-Router-Key") or ""
+            via_bearer = False
             if not supplied:
                 auth = self.headers.get("Authorization") or ""
                 if auth.lower().startswith("bearer "):
                     supplied = auth[7:].strip()
+                    via_bearer = True
             if not token or not hmac.compare_digest(
                 token.encode(), supplied.encode()
             ):
                 self.close_connection = True
                 self._error(401, "invalid router key")
                 return False
+            # 路由器密钥只用于网关鉴权，不能当上游凭据转发
+            self._strip_auth = via_bearer
         return True
 
     def do_GET(self):
@@ -187,6 +192,9 @@ class Handler(BaseHTTPRequestHandler):
         self.model = None
         self.route_name = "-"
         self.up_stream = False
+        self.sse_terminal = None
+        self._scanbuf = bytearray()
+        self._skip_scan = False
         try:
             self._post()
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
@@ -254,9 +262,12 @@ class Handler(BaseHTTPRequestHandler):
         except (KeyError, TypeError, AttributeError, IndexError):
             return self._error(400, "invalid message or tool format")
         try:
-            prepared = prepare_request(
-                route, body, dict(self.headers.items()), self.cfg
-            )
+            incoming = dict(self.headers.items())
+            if getattr(self, "_strip_auth", False):
+                incoming = {
+                    k: v for k, v in incoming.items() if k.lower() != "authorization"
+                }
+            prepared = prepare_request(route, body, incoming, self.cfg)
         except ValueError as exc:
             return self._error(401, str(exc))
         try:
@@ -346,16 +357,75 @@ class Handler(BaseHTTPRequestHandler):
                 "total_tokens": usage.get("total_tokens", 0) or 0,
             }
 
-    def _scan_usage_line(self, line):
+    MAX_SCAN_LINE = 1024 * 1024
+
+    def _feed_scan(self, chunk):
+        """Incremental SSE scanner for passthrough: usage + terminal state."""
+        buf = self._scanbuf
+        buf.extend(chunk)
+        if self._skip_scan:
+            idx = buf.find(b"\n")
+            if idx < 0:
+                if len(buf) > 4096:
+                    buf.clear()
+                return
+            del buf[: idx + 1]
+            self._skip_scan = False
+        while True:
+            idx = buf.find(b"\n")
+            if idx < 0:
+                if len(buf) > self.MAX_SCAN_LINE:
+                    buf.clear()
+                    self._skip_scan = True
+                break
+            line = bytes(buf[:idx])
+            del buf[: idx + 1]
+            self._scan_sse_line(line)
+
+    def _scan_sse_line(self, line):
         s = line.strip()
-        if not s.startswith(b"data:") or b"usage" not in s:
+        if not s.startswith(b"data:"):
+            return
+        payload = s[5:].strip()
+        if payload == b"[DONE]":
+            if self.sse_terminal is None:
+                self.sse_terminal = "done"
+            return
+        if not any(
+            marker in payload
+            for marker in (
+                b'"usage"',
+                b'"response.completed"',
+                b'"response.incomplete"',
+                b'"response.failed"',
+                b'"response.cancelled"',
+                b'"error"',
+                b'"type":"error"',
+                b'"finish_reason"',
+            )
+        ):
             return
         try:
-            obj = json.loads(s[5:].strip())
+            obj = json.loads(payload)
         except Exception:
             return
         if not isinstance(obj, dict):
             return
+        kind = obj.get("type")
+        if kind == "response.completed":
+            self.sse_terminal = "completed"
+        elif kind == "response.incomplete":
+            self.sse_terminal = "incomplete"
+        elif kind in ("response.failed", "response.cancelled"):
+            self.sse_terminal = kind
+            self.outcome = "error"
+        elif kind == "error" or obj.get("error"):
+            self.sse_terminal = "failed"
+            self.outcome = "error"
+        for choice in obj.get("choices") or []:
+            if isinstance(choice, dict) and choice.get("finish_reason"):
+                if self.sse_terminal is None:
+                    self.sse_terminal = "completed"
         usage = obj.get("usage")
         if not isinstance(usage, dict):
             resp = obj.get("response")
@@ -368,6 +438,8 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return
         if isinstance(obj, dict):
+            if obj.get("error") or obj.get("status") == "failed":
+                self.outcome = "error"
             self._set_usage(obj.get("usage"))
 
     def _forward(self, r):
@@ -388,18 +460,17 @@ class Handler(BaseHTTPRequestHandler):
                 self._scan_json_usage(r.content)
                 return self._send(r.status_code, r.content, ctype or "application/json", r.headers)
             self._start(r.headers)
-            buf = b""
-            for chunk in r.iter_content(chunk_size=None):
-                if not chunk:
-                    continue
+            for chunk in iter_chunks(r):
                 self._chunk(chunk)
-                buf += chunk
-                if b"\n" in buf:
-                    *lines, buf = buf.split(b"\n")
-                    for line in lines:
-                        self._scan_usage_line(line)
-            if buf:
-                self._scan_usage_line(buf)
+                self._feed_scan(chunk)
+            if self._scanbuf:
+                self._feed_scan(b"\n")
+            if self.sse_terminal is None:
+                self.outcome = "truncated"
+                log.warning(
+                    "route=%s sse stream ended without a terminal event",
+                    self.route_name,
+                )
             return self._end()
         if self.stream:
             self._start(r.headers)

@@ -1,6 +1,7 @@
 import json
 import os
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
@@ -65,6 +66,12 @@ class Gateway(unittest.TestCase):
                         url=url + "/chat/completions",
                         protocol="chat_completions",
                         aliases={"fast": "local-v1"},
+                    ),
+                    dict(
+                        name="pass",
+                        match=["pass-*"],
+                        url=url + "/responses",
+                        auth="passthrough",
                     ),
                 ]
             }
@@ -416,6 +423,34 @@ class Gateway(unittest.TestCase):
         self.assertIn("response.output_text.delta", data)
         self.assertIn("response.completed", data)
 
+    def test_router_key_bearer_not_forwarded(self):
+        self.up.reply = (200, {"ok": True})
+        with (
+            patch.dict(os.environ, TEST_ROUTER_TOKEN="mock3"),
+            patch.object(self.cfg, "token_env", "TEST_ROUTER_TOKEN"),
+        ):
+            r = self.client.post(
+                self.base + "/responses",
+                json=dict(model="pass-x", input="hi"),
+                headers={"Authorization": "Bearer mock3"},
+                timeout=3,
+            )
+            self.assertEqual(r.status_code, 200)
+            self.assertNotIn("Authorization", self.up.received[-1][2])
+
+    def test_sse_terminal_state_logged(self):
+        cases = [
+            ([{"type": "response.completed", "response": {"output": [], "usage": {}}}], "outcome=ok"),
+            ([{"type": "response.failed", "response": {"error": {"message": "boom"}}}], "outcome=error"),
+            ([{"type": "response.output_text.delta", "delta": "hi"}], "outcome=truncated"),
+        ]
+        for events, expected in cases:
+            self.up.reply = (200, events)
+            with self.assertLogs("responses_router", level="INFO") as cm:
+                r = self.post("responses", input="hi", stream=True)
+            self.assertEqual(r.status_code, 200)
+            self.assertTrue(any(expected in line for line in cm.output), cm.output)
+
     def test_router_key_bearer(self):
         with (
             patch.dict(os.environ, TEST_ROUTER_TOKEN="mock2"),
@@ -462,3 +497,61 @@ class Gateway(unittest.TestCase):
                     self.assertEqual(main([*cmd, "-c", str(path)]), 0)
             self.assertIn("target=local-v1", output.getvalue())
             self.assertIn("protocol=chat_completions", output.getvalue())
+
+
+class SlowUpstream(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        e1 = b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hi"}\n\n'
+        e2 = b'event: response.completed\ndata: {"type":"response.completed","response":{"output":[],"usage":{"input_tokens":1,"output_tokens":1}}}\n\n'
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(e1) + len(e2)))
+        self.end_headers()
+        self.wfile.write(e1)
+        self.wfile.flush()
+        self.server.prefetched = not self.server.ev.wait(1.5)
+        try:
+            self.wfile.write(e2)
+            self.wfile.flush()
+        finally:
+            self.server.done.set()
+
+
+class SlowStreamTests(unittest.TestCase):
+    def test_content_length_stream_is_not_buffered(self):
+        up = ThreadingHTTPServer(("127.0.0.1", 0), SlowUpstream)
+        up.ev = threading.Event()
+        up.done = threading.Event()
+        up.prefetched = True
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+        self.addCleanup(up.server_close)
+        self.addCleanup(up.shutdown)
+        cfg = parse_config({"routes": [{"name": "slow", "match": ["slow-*"],
+                                        "url": "http://127.0.0.1:%d/x" % up.server_port}]})
+        router = make_server(cfg, port=0)
+        threading.Thread(target=router.serve_forever, daemon=True).start()
+        self.addCleanup(router.server_close)
+        self.addCleanup(router.shutdown)
+        session = requests.Session()
+        session.trust_env = False
+        t0 = time.time()
+        r = session.post("http://127.0.0.1:%d/v1/responses" % router.server_port,
+                         json={"model": "slow-1", "input": "hi", "stream": True},
+                         stream=True, timeout=10)
+        it = r.iter_content(chunk_size=1)
+        first = next(it)
+        elapsed = time.time() - t0
+        up.ev.set()
+        rest = b"".join(it)
+        r.close()
+        self.assertTrue(up.done.wait(2))
+        self.assertTrue(first)
+        self.assertLess(elapsed, 1.0)
+        self.assertFalse(up.prefetched)
+        self.assertIn(b"response.completed", rest)

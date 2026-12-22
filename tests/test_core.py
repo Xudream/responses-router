@@ -243,17 +243,95 @@ class TestReviewFixes(unittest.TestCase):
             "responses_router.transforms._codex_tokens",
             return_value=("tok-from-file", "acct-from-file"),
         ):
+            # 外来 token 不能配本机 account_id，也不该覆盖它
             _b, headers, _px = prepare_request(
                 route, {"model": "gpt-x", "input": []},
                 {"authorization": "Bearer client-token"}, cfg,
             )
             self.assertEqual(headers["Authorization"], "Bearer client-token")
+            self.assertNotIn("chatgpt-account-id", headers)
+            # 客户端带的就是本机 codex 登录 token 时，才补成对的 account_id
+            _b, headers, _px = prepare_request(
+                route, {"model": "gpt-x", "input": []},
+                {"authorization": "Bearer tok-from-file"}, cfg,
+            )
+            self.assertEqual(headers["Authorization"], "Bearer tok-from-file")
             self.assertEqual(headers["chatgpt-account-id"], "acct-from-file")
             _b, headers2, _px = prepare_request(
                 route, {"model": "gpt-x", "input": []}, {}, cfg
             )
             self.assertEqual(headers2["Authorization"], "Bearer tok-from-file")
             self.assertEqual(headers2["chatgpt-account-id"], "acct-from-file")
+
+    def test_tool_arguments_done_completes_partial_delta(self):
+        tr = ChatStreamTranslator("m")
+        tr.start()
+        tr.process_object({"type": "response.output_item.added", "output_index": 0,
+                           "item": {"type": "function_call", "call_id": "c1", "name": "f",
+                                    "arguments": ""}})
+        out = tr.process_object({"type": "response.function_call_arguments.delta",
+                                 "output_index": 0, "delta": '{"a":'})
+        out += tr.process_object({"type": "response.function_call_arguments.done",
+                                  "output_index": 0, "arguments": '{"a":1}'})
+        args = ""
+        for piece in out:
+            obj = json.loads(piece[6:])
+            for tc in obj["choices"][0]["delta"].get("tool_calls") or []:
+                args += tc["function"].get("arguments") or ""
+        self.assertEqual(args, '{"a":1}')
+        with self.assertRaises(ValueError):
+            tr.process_object({"type": "response.function_call_arguments.done",
+                               "output_index": 0, "arguments": '{"b":2}'})
+
+    def test_text_snapshot_completes_partial_delta(self):
+        tr = ChatStreamTranslator("m")
+        tr.start()
+        out = tr.process_object({"type": "response.output_text.delta", "delta": "hel"})
+        resp = {"output": [{"type": "message", "role": "assistant",
+                            "content": [{"type": "output_text", "text": "hello"}]}],
+                "usage": {}}
+        out += tr.process_object({"type": "response.completed", "response": resp})
+        content = "".join(
+            json.loads(p[6:])["choices"][0]["delta"].get("content", "")
+            for p in out
+            if p.startswith("data: {")
+        )
+        self.assertEqual(content, "hello")
+
+    def test_route_params_drop_override_reasoning_map(self):
+        cfg = parse_config({"routes": [{
+            "name": "r", "match": ["m-*"], "url": "http://x", "auth": "none",
+            "params": {"drop": ["seed"], "override": {"store": False}},
+            "reasoning_map": {"minimal": "low"},
+        }]})
+        route = cfg.routes[0]
+        payload = {"model": "m-1", "seed": 1, "store": True,
+                   "reasoning": {"effort": "minimal"}}
+        body, _headers, _px = prepare_request(route, payload, {}, cfg)
+        out = json.loads(body)
+        self.assertNotIn("seed", out)
+        self.assertIs(out["store"], False)
+        self.assertEqual(out["reasoning"]["effort"], "low")
+        with self.assertRaises(Exception):
+            parse_config({"routes": [{"name": "b", "match": ["x"], "url": "http://x",
+                                      "params": {"bogus": []}}]})
+
+    def test_tool_choice_selective_filtering(self):
+        from responses_router.bridge import chat_tools
+
+        tools = [{"type": "function", "name": "read", "parameters": {}},
+                 {"type": "web_search"}]
+        out = chat_tools({"tools": tools,
+                          "tool_choice": {"type": "function", "name": "read"}}, {})
+        self.assertEqual([t["function"]["name"] for t in out], ["read"])
+        with self.assertRaises(ValueError):
+            chat_tools({"tools": tools, "tool_choice": {"type": "web_search"}}, {})
+        with self.assertRaises(ValueError):
+            chat_tools({"tools": [{"type": "web_search"}], "tool_choice": "required"}, {})
+        self.assertEqual(chat_tools({"tools": tools, "tool_choice": "none"}, {}), [])
+        self.assertEqual(
+            len(chat_tools({"tools": tools, "tool_choice": "required"}, {})), 1
+        )
 
     def test_orphan_tool_arguments_delta_is_ignored(self):
         tr = ChatStreamTranslator("m")
@@ -298,11 +376,13 @@ class TestReviewFixes(unittest.TestCase):
     def test_chat_to_responses_forwards_more_params(self):
         out = chat_to_responses({
             "model": "m", "messages": [{"role": "user", "content": "hi"}],
-            "presence_penalty": 0.5, "frequency_penalty": -0.2,
+            "presence_penalty": 0.5, "frequency_penalty": -0.2, "seed": 7,
             "top_logprobs": 3, "store": False, "service_tier": "auto",
         })
-        self.assertEqual(out["presence_penalty"], 0.5)
-        self.assertEqual(out["frequency_penalty"], -0.2)
+        # 非 Responses 标准参数不再透传（上游可能严格校验）
+        self.assertNotIn("presence_penalty", out)
+        self.assertNotIn("frequency_penalty", out)
+        self.assertNotIn("seed", out)
         self.assertEqual(out["top_logprobs"], 3)
         self.assertIs(out["store"], False)
         self.assertEqual(out["service_tier"], "auto")

@@ -38,6 +38,46 @@ def upstream(handler, route, prepared):
         time.sleep(int(delay))
 
 
+def iter_chunks(response, size=65536):
+    """Yield response bytes as they arrive.
+
+    ``requests.iter_content(chunk_size=None)`` and ``iter_lines()`` buffer until
+    a full block (or EOF) for Content-Length responses; ``read1`` returns what
+    is available immediately for both chunked and Content-Length bodies, and
+    still decodes Content-Encoding.
+    """
+    raw = response.raw
+    read1 = getattr(raw, "read1", None)
+    if read1 is not None:
+        while True:
+            chunk = read1(size, decode_content=True)
+            if not chunk:
+                break
+            yield chunk
+    else:  # pragma: no cover - urllib3 < 2 fallback
+        for chunk in response.iter_content(chunk_size=1):
+            if chunk:
+                yield chunk
+
+
+def iter_lines(response):
+    """Yield decoded SSE lines from *response* without request-layer buffering."""
+    buf = bytearray()
+    for chunk in iter_chunks(response):
+        buf.extend(chunk)
+        start = 0
+        while True:
+            idx = buf.find(b"\n", start)
+            if idx < 0:
+                break
+            yield bytes(buf[start:idx]).decode("utf-8", "replace").rstrip("\r")
+            start = idx + 1
+        if start:
+            del buf[:start]
+    if buf:
+        yield bytes(buf).decode("utf-8", "replace").rstrip("\r")
+
+
 def new_session():
     session = requests.Session()
     session.trust_env = False

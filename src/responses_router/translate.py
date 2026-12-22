@@ -161,10 +161,7 @@ def chat_to_responses(body: Dict[str, Any]) -> Dict[str, Any]:
         "temperature",
         "top_p",
         "parallel_tool_calls",
-        "presence_penalty",
-        "frequency_penalty",
         "top_logprobs",
-        "seed",
         "user",
         "metadata",
         "store",
@@ -291,8 +288,8 @@ class ChatStreamTranslator:
         self.created = int(time.time())
         self._started = False
         self._tool_index = 0
-        self._has_text = False
-        self._arguments = set()
+        self._text = ""
+        self._args_text: Dict[int, str] = {}
         self._output_to_tool: Dict[int, int] = {}
 
     def _chunk(
@@ -326,16 +323,18 @@ class ChatStreamTranslator:
         etype = obj.get("type") or event
         out: List[str] = []
         if etype == "response.output_text.delta":
-            self._has_text = True
-            out.append(self._chunk({"content": obj.get("delta") or ""}))
+            text = obj.get("delta") or ""
+            self._text += text
+            out.append(self._chunk({"content": text}))
         elif etype == "response.output_item.added":
             item = obj.get("item") or {}
             if item.get("type") == "function_call":
                 idx = self._tool_index
-                if item.get("arguments"):
-                    self._arguments.add(idx)
                 self._tool_index += 1
                 self._output_to_tool[int(obj.get("output_index", 0))] = idx
+                args = item.get("arguments") or ""
+                if args:
+                    self._args_text[idx] = args
                 out.append(
                     self._chunk(
                         {
@@ -346,7 +345,7 @@ class ChatStreamTranslator:
                                     "type": "function",
                                     "function": {
                                         "name": item.get("name") or "",
-                                        "arguments": item.get("arguments") or "",
+                                        "arguments": args,
                                     },
                                 }
                             ]
@@ -361,11 +360,26 @@ class ChatStreamTranslator:
             if idx is None:
                 # 没先见过 output_item.added 的孤立参数事件：忽略，别打断整条流
                 return []
-            if etype.endswith(".done") and idx in self._arguments:
+            prev = self._args_text.get(idx, "")
+            if etype.endswith(".done"):
+                full = obj.get("arguments")
+                if full is None:
+                    full = obj.get("delta") or ""
+                if not full or full == prev:
+                    return []
+                if not full.startswith(prev):
+                    raise ValueError("conflicting tool arguments")
+                rest = full[len(prev):]
+                self._args_text[idx] = full
+                return out + [
+                    self._chunk(
+                        {"tool_calls": [{"index": idx, "function": {"arguments": rest}}]}
+                    )
+                ]
+            args = obj.get("delta") or ""
+            if not args:
                 return []
-            args = obj.get("delta") or obj.get("arguments") or ""
-            if args:
-                self._arguments.add(idx)
+            self._args_text[idx] = prev + args
             out.append(
                 self._chunk(
                     {
@@ -382,15 +396,25 @@ class ChatStreamTranslator:
             resp = obj["response"]
             if not isinstance(resp, dict):
                 raise ValueError("invalid terminal response")
-            # Some servers emit only the final snapshot.
-            if not self._has_text:
-                content = responses_to_chat(resp, self.model)["choices"][0]["message"][
-                    "content"
-                ]
-                if content:
+            # 快照里的文本：补齐增量没发完的部分（正常情况等于已发文本）
+            content = (
+                responses_to_chat(resp, self.model)["choices"][0]["message"]["content"]
+                or ""
+            )
+            if content:
+                if not self._text:
                     out.append(self._chunk({"content": content}))
+                    self._text = content
+                elif content == self._text:
+                    pass
+                elif content.startswith(self._text):
+                    rest = content[len(self._text):]
+                    out.append(self._chunk({"content": rest}))
+                    self._text = content
+                else:
+                    raise ValueError("conflicting text snapshot")
             for i, item in enumerate(resp.get("output") or []):
-                if item.get("type") != "function_call":
+                if not isinstance(item, dict) or item.get("type") != "function_call":
                     continue
                 if i not in self._output_to_tool:
                     out.extend(
@@ -402,19 +426,18 @@ class ChatStreamTranslator:
                             )
                         )
                     )
-                elif (
-                    item.get("arguments")
-                    and self._output_to_tool[i] not in self._arguments
-                ):
-                    out.extend(
-                        self.process_object(
-                            dict(
-                                type="response.function_call_arguments.done",
-                                output_index=i,
-                                arguments=item["arguments"],
+                else:
+                    full = item.get("arguments") or ""
+                    if full:
+                        out.extend(
+                            self.process_object(
+                                dict(
+                                    type="response.function_call_arguments.done",
+                                    output_index=i,
+                                    arguments=full,
+                                )
                             )
                         )
-                    )
             has_tools = self._tool_index > 0
             finish = "tool_calls" if has_tools else "stop"
             if etype == "response.incomplete":

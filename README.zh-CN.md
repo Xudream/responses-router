@@ -141,7 +141,7 @@ attempts = 1
 - 配置按 `--config`、`RESPONSES_ROUTER_CONFIG`、用户配置文件的顺序选择。显式指定的文件不存在会报错。项目目录配置请使用 `serve -c ./responses-router.toml`。
 - 普通路由默认 `auth = "none"`。如需转发客户端令牌，显式选择 `passthrough`。ChatGPT 预设仍默认透传。未设置 `proxy` 时直连。
 - 首个匹配的路由生效。别名也参与匹配并显示在模型列表中。将具体规则放在宽泛规则前。配置检查会提示常见遮挡，不能穷举所有 glob 交集。
-- 默认使用回环地址。非回环监听必须配置 `[server]` 的 `token_env`，值为保存密钥的环境变量名。启用后所有端点都要求路由密钥：`X-Router-Key` 请求头或 `Authorization: Bearer <key>`。外部网络请另外配置 TLS。默认 `max_body_bytes = 33554432`，`max_connections = 64`。
+- 默认使用回环地址。非回环监听必须配置 `[server]` 的 `token_env`，值为保存密钥的环境变量名。启用后所有端点都要求路由密钥：`X-Router-Key` 请求头或 `Authorization: Bearer <key>`。外部网络请另外配置 TLS。用 `Authorization: Bearer` 提供路由密钥时，该请求头会在路由前被剥离（不会转发给上游）。默认 `max_body_bytes = 33554432`，`max_connections = 64`。
 - 路由的 `read_timeout` 是上游读取空闲秒数。`attempts` 可设为 1 到 3，仅重试尚未向客户端输出的 HTTP 429 和 503。若上游指定超过 10 秒或日期形式的 Retry-After，直接返回给客户端。不会自动切换厂商。
 - Responses 路由的 `reasoning` 可选 `auto`（默认，ChatGPT 使用启发式过滤）、`drop`（移除所有历史推理项）或 `keep`（保留）。
 - Unix 下使用 `kill -HUP <PID>` 重新加载路由。配置无效时继续使用原配置。监听地址、端口、连接上限和鉴权环境变量名变动需重启。以下诊断命令只检查本地配置，不调用厂商。
@@ -176,13 +176,16 @@ responses-router explain fast
 | `proxy` | `"system"`/`"env"` 走环境代理；URL 如 `http://127.0.0.1:7890`；不写则直连 |
 | `models` | `/v1/models` 返回的模型 id（可选） |
 | `headers` | 追加给上游的静态请求头（可选表） |
+| `params.drop` | 发给上游前要删除的顶层请求字段（字符串列表） |
+| `params.override` | 强制写入上游请求体的字段表，如 `store = false` |
+| `reasoning_map` | 推理等级映射，如 `minimal = "low"` |
 
 ## 注意 / 踩坑
 
 - **ChatGPT 后端没有公开文档。** 路由器用的是 Codex 自己在用的端点（`https://chatgpt.com/backend-api/codex/responses`），配合 ChatGPT 订阅登录使用。OpenAI 改规则时可能失效。
 - **跨厂商 reasoning 项**：历史里有其他厂商（DeepSeek 等）生成的 reasoning 项、再切到 ChatGPT 时，后端会返回 `Invalid 'input[N].content': array too long... max length 0` 或 `invalid_encrypted_content`。`chatgpt` preset 会自动丢弃这类 reasoning 项（只保留 `content` 为空且 `encrypted_content` 很长的）。
 - ChatGPT Codex 后端**要求 `store: false`**，且 `input` 必须是 list。
-- **Chat Completions → Responses 参数映射**：透传 `temperature`、`top_p`、`max_tokens`/`max_completion_tokens` → `max_output_tokens`、`tools`、`tool_choice`、`parallel_tool_calls`、`presence_penalty`、`frequency_penalty`、`top_logprobs`、`seed`、`user`、`metadata`、`store`、`truncation`、`service_tier`、`reasoning_effort`、`response_format` → `text.format`；Responses 没有对应字段的 Chat 专有参数（`stop`、`logit_bias`、`logprobs`）会被忽略。
+- **Chat Completions → Responses 参数映射**：透传 `temperature`、`top_p`、`max_tokens`/`max_completion_tokens` → `max_output_tokens`、`tools`、`tool_choice`、`parallel_tool_calls`、`top_logprobs`、`user`、`metadata`、`store`、`truncation`、`service_tier`、`reasoning_effort`、`response_format` → `text.format`；Responses 没有标准对应字段的 Chat 参数（`stop`、`logit_bias`、`logprobs`、`presence_penalty`、`frequency_penalty`、`seed`）不会透传，可用路由级 `params.override` / `params.drop` 按上游需要强制设置或剔除字段。
 
 ## 开发
 

@@ -11,7 +11,7 @@ import fnmatch
 import os
 import sys
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
 if sys.version_info >= (3, 11):
@@ -66,6 +66,9 @@ class Route:
     reasoning: str = "auto"
     read_timeout: int = 900
     attempts: int = 1
+    params_drop: List[str] = field(default_factory=list)
+    params_override: Dict[str, Any] = field(default_factory=dict)
+    reasoning_map: Dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self):
         if self.auth is None:
@@ -183,7 +186,10 @@ def parse_config(data: dict) -> Config:
     for i, r in enumerate(raw_routes):
         if not isinstance(r, dict):
             raise ConfigError("route #%d is not a table" % (i + 1))
-        unknown = set(r) - set(Route.__dataclass_fields__)
+        unknown = set(r) - (
+            (set(Route.__dataclass_fields__) - {"params_drop", "params_override"})
+            | {"params"}
+        )
         if unknown:
             raise ConfigError(f"route #{i + 1}: unknown options {sorted(unknown)}")
         if not r.get("name"):
@@ -228,6 +234,27 @@ def parse_config(data: dict) -> Config:
         aliases = r.get("aliases", {})
         if len({k.lower() for k in aliases}) != len(aliases):
             raise ConfigError("duplicate alias ignoring case")
+        params = r.get("params") or {}
+        if not isinstance(params, dict):
+            raise ConfigError("params must be a table")
+        unknown = set(params) - {"drop", "override"}
+        if unknown:
+            raise ConfigError(
+                f"route {r['name']}: unknown params keys {sorted(unknown)}"
+            )
+        drop = params.get("drop") or []
+        if not isinstance(drop, list) or not all(
+            isinstance(x, str) and x.strip() for x in drop
+        ):
+            raise ConfigError("params.drop must be a list of strings")
+        override = params.get("override") or {}
+        if not isinstance(override, dict):
+            raise ConfigError("params.override must be a table")
+        rmap = r.get("reasoning_map") or {}
+        if not isinstance(rmap, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in rmap.items()
+        ):
+            raise ConfigError("reasoning_map must be a string table")
         protocol = r.get("protocol", "responses")
         if protocol not in ("responses", "chat_completions") or (
             protocol != "responses" and r.get("preset") == "chatgpt"
@@ -259,6 +286,9 @@ def parse_config(data: dict) -> Config:
                 aliases={k.lower(): v for k, v in r.get("aliases", {}).items()},
                 read_timeout=positive(r.get("read_timeout", 900), "read_timeout"),
                 attempts=attempts,
+                params_drop=[str(x) for x in drop],
+                params_override=dict(override),
+                reasoning_map=dict(rmap),
                 api_key_env=r.get("api_key_env"),
                 api_key=r.get("api_key"),
                 proxy=r.get("proxy"),

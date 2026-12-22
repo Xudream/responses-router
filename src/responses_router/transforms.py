@@ -85,6 +85,10 @@ def prepare_request(
 
     if "model" in payload:
         payload["model"] = route.target(payload["model"])
+    if route.reasoning_map and isinstance(payload.get("reasoning"), dict):
+        effort = payload["reasoning"].get("effort")
+        if effort in route.reasoning_map:
+            payload["reasoning"]["effort"] = route.reasoning_map[effort]
     if route.reasoning == "drop" and isinstance(payload.get("input"), list):
         payload["input"] = [
             x
@@ -126,7 +130,10 @@ def prepare_request(
             tok, codex_acct = _codex_tokens(cfg.resolve_codex_home())
             if not auth and tok:
                 auth = "Bearer " + tok
-            if not acct:
+                if not acct:
+                    acct = codex_acct
+            elif auth and not acct and tok and auth == "Bearer " + tok:
+                # account_id 必须和对应的 token 成对使用，只有 token 就是本机 codex 登录那个时才补
                 acct = codex_acct
         if auth:
             headers["Authorization"] = auth
@@ -137,6 +144,11 @@ def prepare_request(
             )
         if route.preset == "chatgpt" and acct:
             headers["chatgpt-account-id"] = acct
+
+    for key in route.params_drop:
+        payload.pop(key, None)
+    if route.params_override:
+        payload.update(route.params_override)
 
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
         "utf-8"

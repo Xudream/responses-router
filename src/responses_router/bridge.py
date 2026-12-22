@@ -34,14 +34,24 @@ def chat_tools(body, namespaces):
     names = set()
     tools = []
     skipped = []
+    choice = body.get("tool_choice")
+    if choice is None:
+        choice = "auto"
+    selected = None
+    if isinstance(choice, dict):
+        if choice.get("type") == "function":
+            selected = tool_name(choice)
+        else:
+            # 例如 {"type": "web_search"}：客户端明确选了 Chat 上游不支持的工具
+            raise ValueError("unsupported tool choice for chat upstream")
+    if choice == "none":
+        return []
     for group in body.get("tools") or []:
-        namespace = group["name"] if group["type"] == "namespace" else None
+        namespace = group["name"] if group.get("type") == "namespace" else None
         for tool in group["tools"] if namespace else [group]:
             if tool["type"] != "function":
-                if body.get("tool_choice", "auto") in ("auto", "none"):
-                    skipped.append(tool["type"])
-                    continue
-                raise ValueError("unsupported tool for chat upstream")
+                skipped.append(tool["type"])
+                continue
             name = tool_name(dict(name=tool["name"], namespace=namespace))
             if name in names:
                 raise ValueError("duplicate tool name after namespace conversion")
@@ -52,8 +62,10 @@ def chat_tools(body, namespaces):
                 k: tool[k] for k in ("description", "parameters", "strict") if k in tool
             }
             tools.append(dict(type="function", function=dict(name=name, **fn)))
+    if selected is not None and selected not in names:
+        raise ValueError("unsupported or unknown tool choice for chat upstream")
     if skipped:
-        if not tools and body.get("tool_choice") != "none":
+        if not tools and choice != "none":
             raise ValueError("no compatible tools for chat upstream")
         logging.getLogger("responses_router").debug(
             "skipping optional tools: %r", skipped
@@ -137,7 +149,7 @@ def to_chat(body, namespaces):
         if choice["type"] != "function":
             raise ValueError("unsupported tool choice")
         choice = dict(type="function", function=dict(name=tool_name(choice)))
-    if choice is not None:
+    if choice is not None and not (choice == "none" and not tools):
         out["tool_choice"] = choice
     fmt = (body.get("text") or {}).get("format")
     if fmt and fmt["type"] != "text":
