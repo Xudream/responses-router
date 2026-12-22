@@ -5,6 +5,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+from copy import deepcopy
 from typing import Dict, List, Optional, Tuple
 
 from .config import Config, Route
@@ -88,14 +89,14 @@ def prepare_request(
     for key in route.params_drop:
         payload.pop(key, None)
     if route.params_override:
-        payload.update(route.params_override)
+        payload.update(deepcopy(route.params_override))
     if route.reasoning_map:
         if isinstance(payload.get("reasoning"), dict):
             effort = payload["reasoning"].get("effort")
-            if effort in route.reasoning_map:
+            if isinstance(effort, str) and effort in route.reasoning_map:
                 payload["reasoning"]["effort"] = route.reasoning_map[effort]
         effort = payload.get("reasoning_effort")
-        if effort in route.reasoning_map:
+        if isinstance(effort, str) and effort in route.reasoning_map:
             payload["reasoning_effort"] = route.reasoning_map[effort]
     if route.reasoning == "drop" and isinstance(payload.get("input"), list):
         payload["input"] = [

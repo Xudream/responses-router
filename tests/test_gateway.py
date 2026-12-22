@@ -1,8 +1,11 @@
 import json
+import logging
 import os
+import socket
 import threading
 import time
 import unittest
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
@@ -11,6 +14,27 @@ import requests
 from responses_router.config import ConfigError, load_config, parse_config
 from responses_router.server import make_server
 from responses_router.translate import chat_to_responses
+
+
+@contextmanager
+def request_logs(case):
+    """Wait for the handler's finally block, which can run after the last byte."""
+    done = threading.Event()
+
+    class Completion(logging.Handler):
+        def emit(self, record):
+            if "duration_ms=" in record.getMessage():
+                done.set()
+
+    logger = logging.getLogger("responses_router")
+    with case.assertLogs(logger, level="INFO") as captured:
+        handler = Completion()
+        logger.addHandler(handler)
+        try:
+            yield captured
+            case.assertTrue(done.wait(2), "missing request completion log")
+        finally:
+            logger.removeHandler(handler)
 
 
 class Mock(BaseHTTPRequestHandler):
@@ -370,12 +394,22 @@ class Gateway(unittest.TestCase):
     def test_retry_policy(self):
         with (
             patch.object(self.cfg.routes[0], "attempts", 2),
-            patch("responses_router.transport.time.sleep") as sleep,
+            patch("responses_router.transport.Exchange.wait_retry", return_value=False) as sleep,
         ):
             self.up.reply = (429, dict(error=dict(message="busy")))
             self.assertEqual(self.post("responses", input="hi").status_code, 429)
             self.assertEqual(len(self.up.received), 2)
             sleep.assert_called_once_with(3)
+
+    def test_deadline_during_backoff(self):
+        route = self.cfg.routes[0]
+        self.up.reply = (429, {"error": {"message": "busy"}})
+        with patch.object(route, "attempts", 2), patch.object(route, "total_timeout", 1):
+            with request_logs(self) as cm:
+                response = self.post("responses", input="hi")
+        self.assertEqual(response.status_code, 504)
+        self.assertIn("outcome=timeout", cm.output[-1])
+        self.assertEqual(len(self.up.received), 1)
 
     def test_snapshot_only(self):
         item = dict(
@@ -394,7 +428,7 @@ class Gateway(unittest.TestCase):
         self.assertEqual(first["id"], item["call_id"])
 
     def test_early_error_logged(self):
-        with self.assertLogs("responses_router", level="INFO") as cm:
+        with request_logs(self) as cm:
             r = self.post("responses", "no-such-model", input="hi")
         self.assertEqual(r.status_code, 400)
         self.assertTrue(
@@ -408,7 +442,7 @@ class Gateway(unittest.TestCase):
             [{"type": "response.completed", "response": {
                 "output": [], "usage": {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7}}}],
         )
-        with self.assertLogs("responses_router", level="INFO") as cm:
+        with request_logs(self) as cm:
             r = self.post("responses", input="hi", stream=True)
         self.assertEqual(r.status_code, 200)
         self.assertTrue(
@@ -453,7 +487,7 @@ class Gateway(unittest.TestCase):
         ]
         for events, expected in cases:
             self.up.reply = (200, events)
-            with self.assertLogs("responses_router", level="INFO") as cm:
+            with request_logs(self) as cm:
                 r = self.post("responses", input="hi", stream=True)
             self.assertEqual(r.status_code, 200)
             self.assertTrue(any(expected in line for line in cm.output), cm.output)
@@ -510,12 +544,37 @@ class Gateway(unittest.TestCase):
         ]
         for events, expected_outcome, expected_terminal in cases:
             self.up.reply = (200, events)
-            with self.assertLogs("responses_router", level="INFO") as cm:
+            with request_logs(self) as cm:
                 r = self.post("responses", input="hi", stream=True)
             self.assertEqual(r.status_code, 200)
             joined = "\n".join(cm.output)
             self.assertIn(expected_outcome, joined)
             self.assertIn(expected_terminal, joined)
+
+    def test_bridge_outcomes(self):
+        for stream in (True, False):
+            for reason, expected in [("length", "incomplete"), ("content_filter", "filtered")]:
+                response = dict(status="incomplete", output=[], incomplete_details={
+                    "reason": "max_output_tokens" if reason == "length" else reason})
+                self.up.reply = (200, [dict(type="response.incomplete", response=response)])
+                with request_logs(self) as cm:
+                    self.post(messages=[], stream=stream)
+                self.assertIn(f"outcome={expected} terminal={expected}", cm.output[-1])
+                self.up.reply = (200, [dict(choices=[dict(delta={}, finish_reason=reason)]), "[DONE]"])
+                with request_logs(self) as cm:
+                    self.post("responses", "fast", input="hi", stream=stream)
+                self.assertIn(f"outcome={expected} terminal={expected}", cm.output[-1])
+
+    def test_bridge_snapshot_and_abnormal_end(self):
+        for response, expected in [
+            (dict(status="incomplete", output=[], incomplete_details={"reason":"max_output_tokens"}), "outcome=incomplete terminal=incomplete"),
+            ([dict(type="response.cancelled")], "outcome=error terminal=cancelled"),
+            ([dict(type="response.output_text.delta", delta="partial")], "outcome=truncated terminal=truncated"),
+        ]:
+            self.up.reply = (200, response)
+            with request_logs(self) as cm:
+                self.post(messages=[], stream=True)
+            self.assertIn(expected, cm.output[-1])
 
     def test_chat_finish_reason_maps_to_terminal_state(self):
         cases = [("length", "outcome=incomplete", "terminal=incomplete"),
@@ -530,7 +589,7 @@ class Gateway(unittest.TestCase):
                     "[DONE]",
                 ],
             )
-            with self.assertLogs("responses_router", level="INFO") as cm:
+            with request_logs(self) as cm:
                 r = self.post(model="fast", messages=[], stream=True)
             self.assertEqual(r.status_code, 200)
             joined = "\n".join(cm.output)
@@ -679,35 +738,55 @@ class CancelUpstream(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(e1)
             self.wfile.flush()
-            try:
-                self.connection.settimeout(0.2)
-                # block waiting for upstream to be closed by the router watcher
-                deadline = time.time() + 2.5
-                while time.time() < deadline:
-                    try:
-                        data = self.connection.recv(1)
-                        if data == b"":
-                            break
-                    except OSError:
-                        break
-                else:
-                    self.wfile.write(b"data: {}\n\n")
-                    self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                pass
-            finally:
-                self.server.closed_at = time.time()
+            self.connection.settimeout(3)
+            if self.connection.recv(1) == b"":
+                self.server.peer_closed.set()
+        except socket.timeout:
+            pass  # no EOF observed
         except (BrokenPipeError, ConnectionResetError):
+            self.server.peer_closed.set()
+
+
+class SilentHeaders(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.connection.settimeout(3)
+        try:
+            if not self.connection.recv(1):
+                self.server.peer_closed.set()
+        except socket.timeout:
+            pass
+
+
+class DripUpstream(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", "6")
+        self.end_headers()
+        try:
+            for part in (b"{ ", b"  ", b" }"):
+                self.wfile.write(part)
+                time.sleep(0.8)
+        except OSError:
             pass
 
 
 class RobustnessTests(unittest.TestCase):
-    def _run(self, handler, model, timeout=10):
+    def _run(self, handler, model, timeout=0):
         up = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        up.peer_closed = threading.Event()
         threading.Thread(target=up.serve_forever, daemon=True).start()
         self.addCleanup(up.server_close)
         self.addCleanup(up.shutdown)
-        cfg = parse_config({"routes": [{"name": "m", "match": [model.split("-")[0] + "-*"],
+        cfg = parse_config({"routes": [{"name": "m", "total_timeout": timeout, "match": [model.split("-")[0] + "-*"],
                                         "url": "http://127.0.0.1:%d/x" % up.server_port}]})
         router = make_server(cfg, port=0)
         threading.Thread(target=router.serve_forever, daemon=True).start()
@@ -720,7 +799,7 @@ class RobustnessTests(unittest.TestCase):
 
     def test_abrupt_upstream_recorded_as_error(self):
         up, session, base = self._run(AbruptUpstream, "abrupt-1")
-        with self.assertLogs("responses_router", level="INFO") as cm:
+        with request_logs(self) as cm:
             with session.post(
                 base + "/v1/responses",
                 json={"model": "abrupt-1", "input": "hi", "stream": True},
@@ -736,37 +815,35 @@ class RobustnessTests(unittest.TestCase):
 
     def test_client_cancel_releases_upstream_promptly(self):
         up, session, base = self._run(CancelUpstream, "cancel-1")
-        logs = []
+        with request_logs(self) as cm:
+            with session.post(
+                base + "/v1/responses",
+                json={"model": "cancel-1", "input": "hi", "stream": True},
+                stream=True, timeout=5,
+            ) as r:
+                self.assertTrue(next(r.iter_content(chunk_size=None)))
+            self.assertTrue(up.peer_closed.wait(1.5), "upstream never received EOF")
+        self.assertIn("outcome=disconnected", cm.output[-1])
 
-        class Collect(__import__("logging").Handler):
-            def emit(self, record):
-                logs.append(record.getMessage())
+    def test_deadline_before_headers(self):
+        up, session, base = self._run(SilentHeaders, "slow-1", timeout=1)
+        with request_logs(self) as cm:
+            r = session.post(base + "/responses", json={"model":"slow-1","input":"hi"}, timeout=4)
+        self.assertEqual(r.status_code, 504)
+        self.assertTrue(up.peer_closed.wait(1))
+        self.assertIn("outcome=timeout", cm.output[-1])
 
-        handler = Collect()
-        logging = __import__("logging")
-        logger = logging.getLogger("responses_router")
-        logger.addHandler(handler)
-        self.addCleanup(logger.removeHandler, handler)
-        old_level = logger.level
-        logger.setLevel(logging.INFO)
-        self.addCleanup(logger.setLevel, old_level)
-        r = session.post(
-            base + "/v1/responses",
-            json={"model": "cancel-1", "input": "hi", "stream": True},
-            stream=True,
-            timeout=10,
-        )
-        it = r.iter_content(chunk_size=1)
-        first = next(it)
-        t0 = time.time()
-        r.close()
-        deadline = t0 + 1.5
-        while time.time() < deadline and not any(
-            "outcome=disconnected" in line for line in logs
-        ):
-            time.sleep(0.05)
-        self.assertTrue(first)
-        self.assertTrue(
-            any("outcome=disconnected" in line for line in logs),
-            f"disconnect not logged within 1.5s: {logs}",
-        )
+    def test_deadline_on_dripping_json(self):
+        _, session, base = self._run(DripUpstream, "slow-1", timeout=1)
+        with request_logs(self) as cm:
+            r = session.post(base + "/responses", json={"model":"slow-1","input":"hi"}, timeout=4)
+        self.assertEqual(r.status_code, 504)
+        self.assertIn("outcome=timeout", cm.output[-1])
+
+    def test_deadline_during_silent_stream(self):
+        up, session, base = self._run(CancelUpstream, "slow-1", timeout=1)
+        with request_logs(self) as cm:
+            r = session.post(base + "/responses", json={"model":"slow-1","input":"hi","stream":True}, timeout=4)
+        self.assertIn(b"event: error", r.content)
+        self.assertTrue(up.peer_closed.wait(1))
+        self.assertIn("outcome=timeout", cm.output[-1])

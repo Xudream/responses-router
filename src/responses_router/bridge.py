@@ -168,6 +168,10 @@ def uid(prefix):
     return prefix + "_" + uuid.uuid4().hex
 
 
+class MissingFinish(ValueError):
+    """Chat stream ended without a finish reason."""
+
+
 class ResponseStream:
     """Generate ordered Responses events from either Chat chunks or a full completion."""
 
@@ -232,6 +236,8 @@ class ResponseStream:
                     yield from self.tool_delta(tc.get("index", n), tc)
                 finish = choice.get("finish_reason")
                 self.finish = "tool_calls" if finish == "function_call" else finish
+        if self.finish is None:
+            raise MissingFinish("missing Chat finish reason")
         if self.finish not in ("stop", "length", "tool_calls", "content_filter"):
             raise ValueError("missing or unsupported Chat finish reason")
         incomplete = self.finish in ("length", "content_filter")

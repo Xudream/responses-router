@@ -444,6 +444,22 @@ class TestFinalFixes(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 self._cfg(params={"override": {key: val}})
 
+    def test_params_drop_protected_rejected(self):
+        for key in ("model", "stream", "input", "messages"):
+            with self.subTest(key=key), self.assertRaises(ConfigError):
+                self._cfg(params={"drop": ["seed", key]})
+
+    def test_nested_override_is_request_local(self):
+        cfg = self._cfg(
+            params={"override": {"reasoning": {"effort": "xhigh"}}},
+            reasoning_map={"xhigh": "high", "high": "medium"},
+        )
+        route = cfg.routes[0]
+        for _ in range(2):
+            body, _, _ = prepare_request(route, {"model": "c-1"}, {}, cfg)
+            self.assertEqual(json.loads(body)["reasoning"]["effort"], "high")
+        self.assertEqual(route.params_override["reasoning"]["effort"], "xhigh")
+
     def test_chatgpt_preset_wins_over_override(self):
         cfg = parse_config(
             {
@@ -474,3 +490,69 @@ class TestFinalFixes(unittest.TestCase):
             self._cfg(total_timeout=-1)
         with self.assertRaises(ConfigError):
             self._cfg(total_timeout=True)
+
+
+class TestTransportLifecycle(unittest.TestCase):
+    def test_new_session_works_outside_exchange(self):
+        from responses_router.transport import new_session
+
+        class Ping(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Ping)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        session = new_session()
+        self.addCleanup(session.close)
+        r = session.get("http://127.0.0.1:%d/" % srv.server_port, timeout=3)
+        self.assertEqual(r.text, "ok")
+
+    def test_abnormal_producer_retires_and_closes_session(self):
+        import socket
+        import time
+
+        from responses_router.transport import new_session, upstream
+
+        class FakeHandler:
+            deadline = None
+
+            def __init__(self):
+                a, b = socket.socketpair()
+                self.connection = a
+                self._peer = b
+                self.session = new_session()
+
+        handler = FakeHandler()
+        self.addCleanup(handler._peer.close)
+        self.addCleanup(handler.connection.close)
+        old = handler.session
+        closed = []
+        orig_close = old.close
+        old.close = lambda: (closed.append(1), orig_close())
+
+        tmp = socket.socket()
+        tmp.bind(("127.0.0.1", 0))
+        port = tmp.getsockname()[1]
+        tmp.close()
+        route = Route(
+            name="bad",
+            match=["bad-*"],
+            url="http://127.0.0.1:%d/x" % port,
+            read_timeout=1,
+        )
+        with self.assertRaises(requests.RequestException):
+            with upstream(handler, route, (b"{}", {}, None)):
+                pass
+        self.assertIsNot(handler.session, old)
+        deadline = time.time() + 2
+        while not closed and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(len(closed), 1)

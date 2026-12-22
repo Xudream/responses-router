@@ -251,10 +251,10 @@ def parse_config(data: dict) -> Config:
         override = params.get("override") or {}
         if not isinstance(override, dict):
             raise ConfigError("params.override must be a table")
-        protected = {"model", "stream", "input", "messages"} & set(override)
+        protected = {"model", "stream", "input", "messages"} & (set(override) | set(drop))
         if protected:
             raise ConfigError(
-                f"route {r['name']}: params.override cannot set protected keys {sorted(protected)}"
+                f"route {r['name']}: params.drop and params.override cannot modify protected keys {sorted(protected)}"
             )
         rmap = r.get("reasoning_map") or {}
         if not isinstance(rmap, dict) or not all(
