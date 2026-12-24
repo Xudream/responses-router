@@ -1,0 +1,19 @@
+# systemd --user unit template.
+# 1) cp examples/responses-router.service ~/.config/systemd/user/
+# 2) systemctl --user daemon-reload
+# 3) systemctl --user enable --now responses-router.service
+# 4) journalctl --user -u responses-router -f
+[Unit]
+Description=responses-router local LLM gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/responses-router serve
+Environment=RESPONSES_ROUTER_CONFIG=%h/.config/responses-router/config.toml
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

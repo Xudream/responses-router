@@ -1,8 +1,16 @@
 # responses-router
 
-一个很小的本地网关：按**模型名**把 **OpenAI Responses API**（以及 **Chat Completions**）请求转发到不同的厂商端点。一个 `base_url` 同时覆盖 ChatGPT 订阅、DeepSeek 或任意 OpenAI 兼容端点，让 Codex 之类的客户端可以在**同一个会话里跨厂商切模型**。
+[![CI](https://github.com/Xudream/responses-router/actions/workflows/ci.yml/badge.svg)](https://github.com/Xudream/responses-router/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/responses-router.svg)](https://pypi.org/project/responses-router/)
+[![Python](https://img.shields.io/pypi/pyversions/responses-router.svg)](https://pypi.org/project/responses-router/)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[English](README.md) | [简体中文](README.zh-CN.md)
 
-单依赖（`requests`），无数据库、不需要 Docker。
+一个 `base_url` 同时覆盖 **ChatGPT 订阅**、**DeepSeek**、**GLM**、本地 vLLM 以及任意 OpenAI 兼容端点。在**同一个 Codex 会话里跨厂商切模型**——不用改 provider、不用新开会话、不用复制粘贴历史。
+
+![终端演示：一个本地网关按模型名路由 deepseek、chatgpt 和本地模型](docs/demo.gif)
+
+一个小型单包项目：仅依赖 `requests`，无数据库、不需要 Docker，默认只监听回环地址，几千行可审计的 Python。
 
 ## 为什么
 
@@ -17,6 +25,16 @@ Codex ──► http://127.0.0.1:8799 ──┬─ deepseek-*  ──► https:/
 ```
 
 其他说 OpenAI Responses / Chat Completions 协议的客户端也可以直接把 `base_url` 指过来用。
+
+## 对比
+
+| | 原生 Codex | LiteLLM Proxy | responses-router |
+|---|---|---|---|
+| 同一会话内切换厂商 | 不行——每个 thread 绑定一个 `model_provider` | 可以 | 可以 |
+| ChatGPT 订阅登录（`requires_openai_auth`） | 内置 | 通过 provider 配置 | 透传，缺失时回退 `~/.codex/auth.json` |
+| ChatGPT 特殊兼容（`store:false`、跨厂商 reasoning 清理） | 内置 | 需手工配置 | `chatgpt` preset 自动处理 |
+| 体积/部署 | 仅客户端 | 功能更全（预算、密钥、面板等），安装更重 | 单个包、仅一个依赖（`requests`），默认仅回环 |
+| 适合 | 单一 provider | 团队、多供应商运营与观测 | 想要一个小而可审计的本地 Codex 路由器的开发者 |
 
 ## 功能
 
@@ -38,20 +56,23 @@ Codex ──► http://127.0.0.1:8799 ──┬─ deepseek-*  ──► https:/
 ## 安装
 
 ```bash
-git clone https://github.com/Xudream/responses-router.git
-cd responses-router
-pipx install .
-# 或: pip install .
+pipx install responses-router        # 或: uv tool install responses-router
+# 或从源码安装:
+#   git clone https://github.com/Xudream/responses-router.git
+#   cd responses-router && pipx install .
 ```
 
-要求 Python >= 3.9。依赖会自动安装。
+要求 Python >= 3.9。运行时只依赖 `requests`；Python < 3.11 会额外安装 `tomli`。
 
 ## 快速开始
+
+### 1. 生成配置
 
 ```bash
 responses-router init          # 生成 ~/.config/responses-router/config.toml
 # 编辑配置：写路由和 key 的环境变量名（不要写明文密钥）
-responses-router serve
+responses-router validate      # 可选：校验配置
+responses-router serve         # 监听 127.0.0.1:8799
 ```
 
 配置示例：
@@ -87,7 +108,7 @@ auth = "passthrough"
 
 ```
 
-### 配合 Codex
+### 2. 让 Codex 指向路由器
 
 `~/.codex/config.toml`：
 
@@ -106,6 +127,10 @@ requires_openai_auth = true   # Codex 会附带并刷新它的 ChatGPT Authoriza
 `requires_openai_auth = true` 让 Codex 在请求里带上 ChatGPT token（路由器在 `chatgpt` 路由转发它，其他路由忽略它）。模型列表可以用 `model_catalog_json` 指向合并后的模型目录，或在 Codex >= 0.159 里用 `model_catalog_url = "http://127.0.0.1:8799/v1/models"` + `api_key_model_discovery` 特性。
 
 之后在任意 Codex 线程里，`deepseek-*` 与 `gpt-*` 之间切模型直接可用，不用换 provider。
+
+### 3. 在会话里切换模型
+
+在同一个 Codex 线程里直接从模型选择器选 `deepseek-flash`、`gpt-*` 或任意路由别名。路由器按模型名分发；`chatgpt` preset 会处理跨厂商历史兼容（reasoning 项清理、`store:false`），来回切换不会报 HTTP 400。
 
 ### 配合 OpenAI Python SDK
 
@@ -196,8 +221,12 @@ responses-router explain fast
 ## 开发
 
 ```bash
+pip install -e ".[dev]"
+ruff check src tests
 PYTHONPATH=src python -m unittest discover -s tests -v
 ```
+
+更多文档：[CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md) · [examples/](examples/)
 
 ## License
 

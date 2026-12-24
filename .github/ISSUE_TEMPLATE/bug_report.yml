@@ -1,0 +1,47 @@
+name: Bug report
+description: Something is not working as expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please redact API keys, ChatGPT tokens and account ids from configs and logs.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you run and what did you expect instead?
+      placeholder: "I switched from deepseek-flash to gpt-* in the same Codex thread and got ..."
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Minimal route config
+      description: Redact all keys/tokens (use env var names).
+      render: toml
+  - type: dropdown
+    id: client
+    attributes:
+      label: Client
+      options:
+        - Codex CLI
+        - Codex desktop app
+        - OpenAI Python SDK
+        - curl / other HTTP client
+        - responses-router CLI itself
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Router version / commit
+      placeholder: "output of `responses-router --version`"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs / error output
+      description: Router logs (status, outcome, terminal, route) or upstream error messages, redacted.
+      render: text

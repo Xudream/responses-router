@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions & show your setup
+    url: https://github.com/Xudream/responses-router/discussions
+    about: Ask for config help or share which providers/clients you use.
+  - name: Security report
+    url: https://github.com/Xudream/responses-router/security/advisories/new
+    about: Please report vulnerabilities privately.

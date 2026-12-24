@@ -1,0 +1,17 @@
+# Merge into ~/.codex/config.toml so Codex uses responses-router as its only provider.
+# Switch between deepseek-* / gpt-* / fast in the model picker inside one thread.
+
+model = "deepseek-flash"
+model_provider = "router"
+
+[model_providers.router]
+name = "responses-router"
+base_url = "http://127.0.0.1:8799"
+wire_api = "responses"
+supports_websockets = false
+# Codex attaches its ChatGPT Authorization header and refreshes it for you.
+requires_openai_auth = true
+
+# Optional: let the Codex model picker discover models from the router.
+# model_catalog_url = "http://127.0.0.1:8799/v1/models"
+# (enable the api_key_model_discovery feature in Codex >= 0.159)
